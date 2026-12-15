@@ -28,8 +28,11 @@ Drop-in, backwards-compatible replacement for Adminer's built-in `login-otp` plu
 
 Because the v1 configuration schema uses typed `Authenticator` objects (matching `django-allauth`), future methods slot directly into the same config file without schema migration:
 
-- **`webauthn`** — FIDO2 / Passkeys (hardware security keys and platform authenticators).
-- **`recovery_codes`** — one-time backup recovery codes backed by a writable store.
+- **`recovery_codes`** — one-time backup recovery codes backed by a pluggable state store.
+- **`webauthn`** — FIDO2 / Security Keys and Passkeys (hardware keys and platform authenticators).
+- **Trusted devices (`settings.trust`)**, **client-certificate mTLS (`client_cert`)**, **Webhook/SMS/Push OTP (`webhook`/`sms`)**, and **OIDC step-up (`oidc`)**.
+
+See [`ROADMAP.md`](ROADMAP.md) for the full weekly integration schedule starting February 2027.
 
 ## Installation
 
