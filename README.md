@@ -1,6 +1,6 @@
 # adminer-mfa
 
-Multi-factor authentication (MFA) plugins for [Adminer](https://www.adminer.org/) 5 & 6.
+Multi-factor authentication (MFA) plugins for [Adminer](https://www.adminer.org/) 5 & 6 (requires **PHP 8.3+**).
 
 Built for single-user and multi-tenant shared hosting environments where a single Adminer instance serves multiple database engines and users, and where individual accounts need flexible, auditable MFA without editing `conf.php` on every change.
 
@@ -19,7 +19,7 @@ Drop-in, backwards-compatible replacement for Adminer's built-in `login-otp` plu
   - Per-`(driver, server, username)` session verification tracking compatible with `AdminerLoginServers` and Post-Redirect-Get (prevents empty-OTP or stale-session bypasses).
   - Strips `permanent` login cookies when OTP is missing/invalid or configuration fails.
   - Per-session timestep replay protection (never echoes submitted OTP values back into the login form HTML).
-  - `#[\SensitiveParameter]` annotations on secret-bearing parameters (PHP 8.2+; safely treated as comments on PHP 7.4–8.1).
+  - `#[\SensitiveParameter]` annotations on secret-bearing parameters.
 
 ## Planned MFA Methods
 

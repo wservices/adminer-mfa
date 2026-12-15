@@ -293,8 +293,7 @@ class AdminerLoginOtp extends Adminer\Plugin {
 					continue;
 				}
 				$expected = $this->getOtp($candidateSlot, $binarySecret);
-				$matches = (function_exists('hash_equals') ? hash_equals($expected, $otp) : ($expected === $otp));
-				if ($matches) {
+				if (hash_equals($expected, $otp)) {
 					return $candidateSlot;
 				}
 			}
