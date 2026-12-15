@@ -27,6 +27,6 @@
         ]
     },
     "scripts": {
-        "test": "@php tests/unit/login_otp.php"
+        "test": "@php tests/unit/login_mfa.php"
     }
 }

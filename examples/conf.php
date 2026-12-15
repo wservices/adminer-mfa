@@ -8,7 +8,7 @@ function adminer_drivers() {
 
 function adminer_object() {
 	require_once ADMINER_DIR . '/plugins/login-servers.php';
-	require_once ADMINER_DIR . '/plugins/login-otp.php';
+	require_once ADMINER_DIR . '/plugins/login-mfa.php';
 
 	// Disable permanent-login cookies so fresh authentication + MFA is required per session.
 	$noPermanentLogin = new class extends Adminer\Plugin {
@@ -28,7 +28,7 @@ function adminer_object() {
 		*/
 	);
 
-	// Instantiate AdminerLoginServers BEFORE AdminerLoginOtp so $_POST["auth"]["driver"]
+	// Instantiate AdminerLoginServers BEFORE AdminerLoginMfa so $_POST["auth"]["driver"]
 	// is populated from the selected server before MFA validation runs.
 	// Supports both the extensible v1 schema (mfa_config.json) and legacy v0 totp_secrets.json.
 	$plugins = array(
@@ -43,7 +43,7 @@ function adminer_object() {
 				'driver' => 'server',
 			),
 		)),
-		new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, $otpOptions),
+		new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, $otpOptions),
 	);
 
 	return new Adminer\Plugins($plugins);

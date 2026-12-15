@@ -10,19 +10,19 @@
 * Note: TOTP replay protection tracks the last used time slot per PHP session; preventing
 * cross-session replay within the time window requires external state (e.g. via a callable).
 * Examples:
-*   new AdminerLoginOtp(base64_decode("SECRET")) // legacy single shared secret
-*   new AdminerLoginOtp(array(base64_decode("PHONE"), base64_decode("BACKUP"))) // multiple devices
-*   new AdminerLoginOtp(array('alice' => array('base32:JBSWY3DPEHPK3PXP', 'base32:GEZDGNBVGY3TQOJQ'))) // per-user devices
-*   new AdminerLoginOtp(array('pgsql' => array('alice' => array($secret1, $secret2)))) // per-driver, per-user
-*   new AdminerLoginOtp('/var/lib/adminer/mfa_config.json') // extensible v1 or legacy v0 JSON file
-*   new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, array('mail_sender' => $fn))
-*   new AdminerLoginOtp(function ($driver, $server, $username) { return array($secret); }) // dynamic lookup
-* @link https://www.adminer.org/plugins/otp/
-* @author Jakub Vrana, https://www.vrana.cz/
+*   new AdminerLoginMfa(base64_decode("SECRET")) // legacy single shared secret
+*   new AdminerLoginMfa(array(base64_decode("PHONE"), base64_decode("BACKUP"))) // multiple devices
+*   new AdminerLoginMfa(array('alice' => array('base32:JBSWY3DPEHPK3PXP', 'base32:GEZDGNBVGY3TQOJQ'))) // per-user devices
+*   new AdminerLoginMfa(array('pgsql' => array('alice' => array($secret1, $secret2)))) // per-driver, per-user
+*   new AdminerLoginMfa('/var/lib/adminer/mfa_config.json') // extensible v1 or legacy v0 JSON file
+*   new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, array('mail_sender' => $fn))
+*   new AdminerLoginMfa(function ($driver, $server, $username) { return array($secret); }) // dynamic lookup
+* @link https://github.com/wservices/adminer-mfa
+* @author wservices Ltd, https://wservices.ch/ (based on AdminerLoginOtp by Jakub Vrana, https://www.vrana.cz/)
 * @license https://www.apache.org/licenses/LICENSE-2.0 Apache License, Version 2.0
 * @license https://www.gnu.org/licenses/gpl-2.0.html GNU General Public License, version 2 (one or other)
 */
-class AdminerLoginOtp extends Adminer\Plugin {
+class AdminerLoginMfa extends Adminer\Plugin {
 	protected $secret;
 	protected $requireAll;
 	protected $digits;
@@ -1146,13 +1146,9 @@ class AdminerLoginOtp extends Adminer\Plugin {
 		return $out;
 	}
 
-	function screenshot() {
-		return "https://www.adminer.org/static/plugins/login-otp.webp";
-	}
-
 	protected $translations = array(
 		'cs' => array(
-			'' => 'Při přihlášení požaduje jednorázové heslo',
+			'' => 'Při přihlášení vyžaduje vícefaktorové ověření (TOTP / e-mail OTP)',
 			'One Time Password' => 'Jednorázové heslo',
 			'One-Time Password required.' => 'Je vyžadováno jednorázové heslo.',
 			'Invalid OTP.' => 'Neplatné jednorázové heslo.',
@@ -1168,7 +1164,7 @@ class AdminerLoginOtp extends Adminer\Plugin {
 				'Příliš mnoho neplatných pokusů o ověření. Odešlete formulář s prázdným polem OTP pro vyžádání nového kódu.',
 		),
 		'de' => array(
-			'' => 'Bei der Anmeldung ist ein Einmalpasswort (Zwei-Faktor-Authentifizierung) erforderlich',
+			'' => 'Bei der Anmeldung ist eine Multi-Faktor-Authentifizierung (TOTP / E-Mail-OTP) erforderlich',
 			'One Time Password' => 'Einmal-Passwort',
 			'One-Time Password required.' => 'Einmal-Passwort erforderlich.',
 			'Invalid OTP.' => 'Ungültiger OTP.',

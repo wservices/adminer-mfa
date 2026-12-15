@@ -4,9 +4,9 @@ Multi-factor authentication (MFA) plugins for [Adminer](https://www.adminer.org/
 
 Built for single-user and multi-tenant shared hosting environments where a single Adminer instance serves multiple database engines and users, and where individual accounts need flexible, auditable MFA without editing `conf.php` on every change.
 
-## Features (`plugins/login-otp.php`)
+## Features (`plugins/login-mfa.php`)
 
-Drop-in, backwards-compatible replacement for Adminer's built-in `login-otp` plugin (`AdminerLoginOtp`):
+Standalone MFA plugin (`AdminerLoginMfa`) compatible with Adminer 5 & 6's `adminer-plugins/` auto-loading and classic `adminer_object()` setups (and backwards-compatible with all `AdminerLoginOtp` configuration formats):
 
 - **Extensible v1 configuration schema (`django-allauth`-style `Authenticator` model)** — every enrolled factor is a typed `{ "type", "id", "label", "active", "data" }` record (`totp`, `email`, and forward-compatible slots for `webauthn`, `recovery_codes`, etc.) so new authentication methods can be added without breaking the config file format.
 - **Multiple TOTP (RFC 6238) devices per user** — accept codes from any enrolled device (e.g. primary phone authenticator + backup device / control-panel TOTP), with optional per-device `digits` and `period`.
@@ -36,11 +36,25 @@ See [`ROADMAP.md`](ROADMAP.md) for the full weekly integration schedule starting
 
 ## Installation
 
-Copy `plugins/login-otp.php` into your Adminer `plugins/` directory and load it in your Adminer bootstrap (`conf.php`).
+### Option 1: Adminer 5 & 6 `adminer-plugins/` auto-loading (recommended)
 
-> **Important:** When using `AdminerLoginServers`, instantiate `AdminerLoginServers` **before** `AdminerLoginOtp` so the selected server's driver is resolved before MFA verification runs.
+1. Copy [`plugins/login-mfa.php`](plugins/login-mfa.php) into `adminer-plugins/login-mfa.php` next to `adminer.php`.
+2. Create `adminer-plugins.php` next to `adminer.php` returning your configured `AdminerLoginMfa` instance (see [`examples/adminer-plugins.php`](examples/adminer-plugins.php)):
 
-See [`examples/conf.php`](examples/conf.php) and [`examples/mfa_config.json.example`](examples/mfa_config.json.example) for a complete production-style setup.
+```php
+<?php
+return array(
+	new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, array(
+		'email_from' => 'adminer@example.com',
+	)),
+);
+```
+
+### Option 2: Custom `adminer_object()` bootstrap (`conf.php`)
+
+Copy `plugins/login-mfa.php` into your Adminer `plugins/` directory and load it in your Adminer bootstrap (see [`examples/conf.php`](examples/conf.php) and [`examples/mfa_config.json.example`](examples/mfa_config.json.example)).
+
+> **Important:** When using `AdminerLoginServers`, instantiate `AdminerLoginServers` **before** `AdminerLoginMfa` so the selected server's driver is resolved before MFA verification runs.
 
 ## Extensible v1 Configuration Format (Recommended)
 
@@ -124,7 +138,7 @@ See [`examples/conf.php`](examples/conf.php) and [`examples/mfa_config.json.exam
 
 1. User enters their database username and password, leaving the **OTP** field empty, and submits the form.
 2. Adminer authenticates against the database (`Driver::connect()`). **No email is sent if the database password is wrong.**
-3. `AdminerLoginOtp::login()` generates a 6-digit (configurable `6..9`) CSPRNG code, stores its `HMAC-SHA256` digest in the PHP session, sends the code to the user's configured email address(es), and displays `Verification code sent to al***@example.com.`.
+3. `AdminerLoginMfa::login()` generates a 6-digit (configurable `6..9`) CSPRNG code, stores its `HMAC-SHA256` digest in the PHP session, sends the code to the user's configured email address(es), and displays `Verification code sent to al***@example.com.`.
 4. User submits their password + emailed OTP code to complete login.
 5. If a user has **both** `totp` and `email` authenticators, entering a valid TOTP code on the first login succeeds immediately without sending any email; leaving OTP empty triggers Email OTP as a fallback.
 
@@ -133,7 +147,7 @@ See [`examples/conf.php`](examples/conf.php) and [`examples/mfa_config.json.exam
 By default, Email OTP uses a hardened PHP `mail()` wrapper (strict address validation, CRLF header stripping, RFC 2047 UTF-8 subject encoding, safe `-f` allowlist regex, `Auto-Submitted: auto-generated`). To use SMTP, Symfony Mailer, PHPMailer, or an HTTP API, pass `mail_sender` in `$options`:
 
 ```php
-new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, array(
+new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, array(
 	'email_from' => 'adminer@example.com',
 	'mail_sender' => function ($to, $subject, $body, $headers) {
 		return my_smtp_send($to, $subject, $body, $headers);
@@ -146,13 +160,13 @@ new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, 
 ### 1. Legacy single shared secret
 
 ```php
-new AdminerLoginOtp(base64_decode("SECRET"));
+new AdminerLoginMfa(base64_decode("SECRET"));
 ```
 
 ### 2. Multiple devices (single-tenant / shared login)
 
 ```php
-new AdminerLoginOtp(array(
+new AdminerLoginMfa(array(
 	base64_decode("PRIMARY_DEVICE_SECRET"),
 	'base32:JBSWY3DPEHPK3PXP',
 ));
@@ -161,7 +175,7 @@ new AdminerLoginOtp(array(
 ### 3. Per-user, multi-device map (opt-in)
 
 ```php
-new AdminerLoginOtp(array(
+new AdminerLoginMfa(array(
 	'alice' => array('base32:JBSWY3DPEHPK3PXP', 'base32:GEZDGNBVGY3TQOJQ'),
 	'bob' => array('base32:MFRGGZDFMZTWQ2LK'),
 ));
@@ -170,13 +184,13 @@ new AdminerLoginOtp(array(
 ### 4. Legacy v0 JSON file (`examples/totp_secrets.json.example`)
 
 ```php
-new AdminerLoginOtp('/var/lib/adminer/totp_secrets.json');
+new AdminerLoginMfa('/var/lib/adminer/totp_secrets.json');
 ```
 
 ### 5. Dynamic callback resolver (v0 secrets or v1 authenticators)
 
 ```php
-new AdminerLoginOtp(function ($driver, $server, $username) {
+new AdminerLoginMfa(function ($driver, $server, $username) {
 	// Return a list of secret strings (v0), a list of authenticator arrays,
 	// or array('required' => true, 'authenticators' => array(...)) (v1).
 	return lookup_user_mfa($driver, $server, $username);
@@ -186,7 +200,7 @@ new AdminerLoginOtp(function ($driver, $server, $username) {
 ### Constructor Parameters
 
 ```php
-new AdminerLoginOtp(
+new AdminerLoginMfa(
 	$secret,              // string | array | callable
 	$requireAll = null,   // bool|null (overrides JSON settings.require_all)
 	$digits = null,       // int|null (6..8, defaults to JSON settings.totp.digits or 6)
@@ -207,7 +221,7 @@ new AdminerLoginOtp(
 ## Running Tests
 
 ```bash
-php tests/unit/login_otp.php
+php tests/unit/login_mfa.php
 # or
 composer test
 ```

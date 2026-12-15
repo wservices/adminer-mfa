@@ -27,9 +27,10 @@ jobs:
 
       - name: Lint PHP files
         run: |
-          php -l plugins/login-otp.php
+          php -l plugins/login-mfa.php
+          php -l examples/adminer-plugins.php
           php -l examples/conf.php
-          php -l tests/unit/login_otp.php
+          php -l tests/unit/login_mfa.php
 
       - name: Run unit tests
-        run: php tests/unit/login_otp.php
+        run: php tests/unit/login_mfa.php

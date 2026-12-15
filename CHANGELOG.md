@@ -2,6 +2,19 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.2.1 (2026-12-15)
+
+### Changed
+
+- Strictly renamed plugin file and class from `plugins/login-otp.php`
+  (`AdminerLoginOtp`) to `plugins/login-mfa.php` (`AdminerLoginMfa`) and
+  `tests/unit/login_otp.php` to `tests/unit/login_mfa.php` so it coexists
+  cleanly alongside Adminer's built-in `login-otp.php` without class or
+  filename collisions.
+- Updated standalone plugin metadata (`@link`, `@author`, removed inherited
+  `login-otp.webp` screenshot URL) and added `examples/adminer-plugins.php`
+  following Adminer 5 & 6's `adminer-plugins/` auto-loading convention.
+
 ## 0.2.0 (2026-12-15)
 
 ### Added
