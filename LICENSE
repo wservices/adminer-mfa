@@ -1,0 +1,9 @@
+Dual-licensed under the Apache License, Version 2.0, or the GNU General Public
+License, Version 2.0 (at your option), matching Adminer's licensing.
+
+- Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+- GNU General Public License 2.0: https://www.gnu.org/licenses/gpl-2.0.html
+
+Original AdminerLoginOtp plugin copyright Jakub Vrana (https://www.vrana.cz/).
+Multi-device, per-user, JSON/callback, and security hardening extensions
+copyright wservices Ltd (https://www.wservices.ch/).

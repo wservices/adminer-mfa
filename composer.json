@@ -1,0 +1,32 @@
+{
+    "name": "wservices/adminer-mfa",
+    "description": "Multi-factor authentication (MFA) plugins for Adminer: multi-device TOTP (RFC 6238), per-user/per-driver maps, JSON secret files, dynamic callbacks, and planned WebAuthn/passkey support.",
+    "type": "library",
+    "license": [
+        "Apache-2.0",
+        "GPL-2.0-only"
+    ],
+    "homepage": "https://github.com/wservices/adminer-mfa",
+    "keywords": [
+        "adminer",
+        "adminer-plugin",
+        "mfa",
+        "2fa",
+        "totp",
+        "otp",
+        "security"
+    ],
+    "require": {
+        "php": ">=7.4",
+        "ext-json": "*",
+        "ext-session": "*"
+    },
+    "autoload": {
+        "classmap": [
+            "plugins/"
+        ]
+    },
+    "scripts": {
+        "test": "@php tests/unit/login_otp.php"
+    }
+}

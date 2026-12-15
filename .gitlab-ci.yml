@@ -1,0 +1,11 @@
+stages:
+  - test
+
+php-test:
+  image: php:8.4-cli
+  stage: test
+  script:
+    - php -l plugins/login-otp.php
+    - php -l examples/conf.php
+    - php -l tests/unit/login_otp.php
+    - php tests/unit/login_otp.php
