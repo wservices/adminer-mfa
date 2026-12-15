@@ -8,37 +8,139 @@ Built for single-user and multi-tenant shared hosting environments where a singl
 
 Drop-in, backwards-compatible replacement for Adminer's built-in `login-otp` plugin (`AdminerLoginOtp`):
 
-- **Multiple TOTP (RFC 6238) devices per user** — accept codes from any enrolled device (e.g. primary phone authenticator + backup device / control-panel TOTP).
-- **Per-user and per-driver maps** — opt-in 2FA per database user and engine (`pgsql`/`psql`, `server`/`mysql`, etc.), or global `requireAll` enforcement.
-- **Read-only JSON secrets file** — sync secrets atomically from an external control panel or config management without modifying `conf.php`; **fails closed** on unreadable or corrupt JSON.
-- **Dynamic callable resolver** — integrate any external store (Vault/OpenBao, Redis, SQLite, LDAP) via `fn(string $driver, string $server, string $username): array`.
-- **Flexible secret encodings** — RFC 4648 Base32 (`base32:...` or uppercase Base32 strings), Base64 (`base64:...`), and raw binary (`base64_decode("SECRET")` legacy format).
+- **Extensible v1 configuration schema (`django-allauth`-style `Authenticator` model)** — every enrolled factor is a typed `{ "type", "id", "label", "active", "data" }` record (`totp`, `email`, and forward-compatible slots for `webauthn`, `recovery_codes`, etc.) so new authentication methods can be added without breaking the config file format.
+- **Multiple TOTP (RFC 6238) devices per user** — accept codes from any enrolled device (e.g. primary phone authenticator + backup device / control-panel TOTP), with optional per-device `digits` and `period`.
+- **Email OTP (`type: "email"`)** — sends a cryptographically random one-time code via email **only after** Adminer validates the database password (`Driver::connect()`), with masked recipient display, HMAC-SHA256 session storage, TTL expiry, per-challenge attempt lockout, resend cooldown, and pluggable SMTP/custom mailer callback.
+- **Per-user, per-driver, per-server, and wildcard scopes** — lookup order: `driver@server` → `driver` (`pgsql`/`psql`, `server`/`mysql`) → `*` → flat user map.
+- **100% backwards-compatible fallback** — supports legacy single shared secret (`base64_decode("SECRET")`), global device list, flat user maps, v0 driver-scoped JSON (`totp_secrets.json`), and dynamic callbacks.
 - **Security hardening:**
-  - Constant-time `hash_equals()` comparison.
+  - Constant-time `hash_equals()` comparison for both TOTP and Email OTP.
   - Zero-padded OTP generation (fixes leading-zero 6-digit codes such as `012345`).
-  - Per-`(driver, server, username)` session verification tracking compatible with `AdminerLoginServers` and Post-Redirect-Get (prevents empty-OTP or stale-session bypasses).
+  - Email OTP codes generated with `random_int()`, stored in `$_SESSION` only as `HMAC-SHA256(code, 256-bit random nonce)` (never plaintext), single-use, rate-limited by `resend_cooldown` (even after exhaustion), and protected against CRLF/sendmail header injection.
+  - Fail-closed behavior on unreadable/corrupt JSON, unsupported schema versions (`version > 1`), mail delivery errors, or accounts configured exclusively with unsupported future authenticator types.
+  - Per-`(driver, server, username)` session verification tracking compatible with `AdminerLoginServers` and Post-Redirect-Get.
   - Strips `permanent` login cookies when OTP is missing/invalid or configuration fails.
-  - Per-session timestep replay protection (never echoes submitted OTP values back into the login form HTML).
+  - Clears pending `$_SESSION["otp"]` on every exit path and never echoes submitted OTP values back into HTML.
   - `#[\SensitiveParameter]` annotations on secret-bearing parameters.
+  - Conforms to Adminer's official `conf/phpcs.xml` coding standard.
 
 ## Planned MFA Methods
 
-`adminer-mfa` is structured to host additional MFA plugins alongside TOTP:
+Because the v1 configuration schema uses typed `Authenticator` objects (matching `django-allauth`), future methods slot directly into the same config file without schema migration:
 
-- **WebAuthn / FIDO2 / Passkeys (`webkey`)** — hardware security keys and platform authenticators.
-- **Recovery / backup codes** — one-time recovery codes backed by a writable store.
+- **`webauthn`** — FIDO2 / Passkeys (hardware security keys and platform authenticators).
+- **`recovery_codes`** — one-time backup recovery codes backed by a writable store.
 
 ## Installation
 
 Copy `plugins/login-otp.php` into your Adminer `plugins/` directory and load it in your Adminer bootstrap (`conf.php`).
 
-> **Important:** When using `AdminerLoginServers`, instantiate `AdminerLoginServers` **before** `AdminerLoginOtp` so the selected server's driver is resolved before OTP verification runs.
+> **Important:** When using `AdminerLoginServers`, instantiate `AdminerLoginServers` **before** `AdminerLoginOtp` so the selected server's driver is resolved before MFA verification runs.
 
-See [`examples/conf.php`](examples/conf.php) for a complete production-style setup.
+See [`examples/conf.php`](examples/conf.php) and [`examples/mfa_config.json.example`](examples/mfa_config.json.example) for a complete production-style setup.
 
-## Usage Examples
+## Extensible v1 Configuration Format (Recommended)
 
-### 1. Legacy single shared secret (100% backwards-compatible)
+```json
+{
+  "version": 1,
+  "settings": {
+    "require_all": false,
+    "totp": {
+      "digits": 6,
+      "period": 30,
+      "window": 1
+    },
+    "email": {
+      "from": "adminer@example.com",
+      "subject": "Adminer verification code",
+      "body": "Your Adminer one-time verification code is: {code}\n\nThis code expires in {minutes} minutes.",
+      "digits": 6,
+      "ttl": 300,
+      "max_attempts": 5,
+      "resend_cooldown": 60
+    }
+  },
+  "users": {
+    "pgsql": {
+      "alice_db": {
+        "required": true,
+        "authenticators": [
+          {
+            "type": "totp",
+            "id": "panel",
+            "label": "Control Panel",
+            "active": true,
+            "data": { "secret": "base32:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP" }
+          },
+          {
+            "type": "email",
+            "id": "work-email",
+            "label": "Work Email",
+            "active": true,
+            "data": { "email": "alice@example.com" }
+          }
+        ]
+      }
+    },
+    "pgsql@prod-db.internal:5432": {
+      "ops_admin": {
+        "required": true,
+        "authenticators": [
+          {
+            "type": "totp",
+            "id": "ops-totp",
+            "active": true,
+            "data": { "secret": "base32:MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK" }
+          },
+          {
+            "type": "webauthn",
+            "id": "yubikey-5",
+            "active": true,
+            "data": { "credential_id": "...", "public_key": "..." }
+          }
+        ]
+      }
+    },
+    "*": {
+      "global_dba": {
+        "authenticators": [
+          {
+            "type": "email",
+            "active": true,
+            "data": { "email": "dba@example.com" }
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+### How Email OTP Login Works
+
+1. User enters their database username and password, leaving the **OTP** field empty, and submits the form.
+2. Adminer authenticates against the database (`Driver::connect()`). **No email is sent if the database password is wrong.**
+3. `AdminerLoginOtp::login()` generates a 6-digit (configurable `6..9`) CSPRNG code, stores its `HMAC-SHA256` digest in the PHP session, sends the code to the user's configured email address(es), and displays `Verification code sent to al***@example.com.`.
+4. User submits their password + emailed OTP code to complete login.
+5. If a user has **both** `totp` and `email` authenticators, entering a valid TOTP code on the first login succeeds immediately without sending any email; leaving OTP empty triggers Email OTP as a fallback.
+
+### Custom Mail Transport (`mail_sender`)
+
+By default, Email OTP uses a hardened PHP `mail()` wrapper (strict address validation, CRLF header stripping, RFC 2047 UTF-8 subject encoding, safe `-f` allowlist regex, `Auto-Submitted: auto-generated`). To use SMTP, Symfony Mailer, PHPMailer, or an HTTP API, pass `mail_sender` in `$options`:
+
+```php
+new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, array(
+	'email_from' => 'adminer@example.com',
+	'mail_sender' => function ($to, $subject, $body, $headers) {
+		return my_smtp_send($to, $subject, $body, $headers);
+	},
+));
+```
+
+## Backwards-Compatible Usage Examples (v0)
+
+### 1. Legacy single shared secret
 
 ```php
 new AdminerLoginOtp(base64_decode("SECRET"));
@@ -48,8 +150,8 @@ new AdminerLoginOtp(base64_decode("SECRET"));
 
 ```php
 new AdminerLoginOtp(array(
-    base64_decode("PRIMARY_DEVICE_SECRET"),
-    'base32:JBSWY3DPEHPK3PXP',
+	base64_decode("PRIMARY_DEVICE_SECRET"),
+	'base32:JBSWY3DPEHPK3PXP',
 ));
 ```
 
@@ -57,41 +159,24 @@ new AdminerLoginOtp(array(
 
 ```php
 new AdminerLoginOtp(array(
-    'alice' => array('base32:JBSWY3DPEHPK3PXP', 'base32:GEZDGNBVGY3TQOJQ'),
-    'bob'   => array('base32:MFRGGZDFMZTWQ2LK'),
+	'alice' => array('base32:JBSWY3DPEHPK3PXP', 'base32:GEZDGNBVGY3TQOJQ'),
+	'bob' => array('base32:MFRGGZDFMZTWQ2LK'),
 ));
 ```
 
-Pass `$requireAll = true` as the second constructor argument to block users who have no enrolled secret.
-
-### 4. Per-driver, per-user JSON file (multi-tenant hosting)
+### 4. Legacy v0 JSON file (`examples/totp_secrets.json.example`)
 
 ```php
 new AdminerLoginOtp('/var/lib/adminer/totp_secrets.json');
 ```
 
-Example `/var/lib/adminer/totp_secrets.json` (recommended permissions: `0440 root:adminer` outside the web root):
-
-```json
-{
-  "psql": {
-    "alice_db": ["JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"]
-  },
-  "mysql": {
-    "bob_db": ["MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK"]
-  }
-}
-```
-
-Driver aliases `psql`/`postgres`/`postgresql` normalize to `pgsql`, and `mysql`/`mariadb` normalize to `server`.
-
-### 5. Dynamic callback resolver
+### 5. Dynamic callback resolver (v0 secrets or v1 authenticators)
 
 ```php
 new AdminerLoginOtp(function ($driver, $server, $username) {
-    // Return an array of Base32 / Base64 / raw binary secrets for this user,
-    // or an empty array if 2FA is not enabled for them.
-    return lookup_user_totp_secrets($driver, $server, $username);
+	// Return a list of secret strings (v0), a list of authenticator arrays,
+	// or array('required' => true, 'authenticators' => array(...)) (v1).
+	return lookup_user_mfa($driver, $server, $username);
 });
 ```
 
@@ -99,19 +184,22 @@ new AdminerLoginOtp(function ($driver, $server, $username) {
 
 ```php
 new AdminerLoginOtp(
-    $secret,            // string | array | callable
-    $requireAll = null, // bool|null (defaults to true for global secret/list, false for maps/files/callables)
-    $digits = 6,        // int >= 6 (default 6)
-    $period = 30,       // int seconds (default 30)
-    $window = 1         // int +/- time-step skew (default 1)
+	$secret,              // string | array | callable
+	$requireAll = null,   // bool|null (overrides JSON settings.require_all)
+	$digits = null,       // int|null (6..8, defaults to JSON settings.totp.digits or 6)
+	$period = null,       // int|null (seconds, defaults to JSON settings.totp.period or 30)
+	$window = null,       // int|null (0..10, defaults to JSON settings.totp.window or 1)
+	$options = array()    // array: mail_sender, email_from, email_subject, email_body,
+	                      //        email_digits, email_ttl, email_max_attempts, email_resend_cooldown
 );
 ```
 
 ## Security Recommendations for Production Deployments
 
-- Store `totp_secrets.json` **outside** the web root in a directory owned by `root:<adminer-pool-group>` (`0750`) with file mode `0440` (read-only for PHP).
+- Store `mfa_config.json` **outside** the web root in a directory owned by `root:<adminer-pool-group>` (`0750`) with file mode `0440` (read-only for PHP).
 - Run Adminer in its own isolated PHP-FPM pool (dedicated OS user, `open_basedir`, private `sys_temp_dir` and `session.save_path`).
-- Note that built-in replay tracking (`$_SESSION["otp_last_slot"]`) is per PHP session; preventing cross-session replay within the `±1` time-step window requires external state (e.g. via a callable backend).
+- Configure SPF/DKIM/DMARC for `email.from` and prefer an authenticated SMTP relay via `mail_sender`.
+- Built-in TOTP replay tracking (`$_SESSION["otp_last_slot"]`) and Email OTP challenges (`$_SESSION["otp_email"]`) are scoped per PHP session; preventing cross-session TOTP replay within the `±1` time-step window requires external state (e.g. via a callable backend).
 
 ## Running Tests
 

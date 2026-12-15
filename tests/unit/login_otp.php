@@ -1,6 +1,6 @@
 #!/usr/bin/env php
 <?php
-// Test AdminerLoginOtp (single secret, multiple devices, per-user/per-driver maps, JSON file, callback, Post-Redirect-Get).
+// Test AdminerLoginOtp (legacy v0 formats, extensible v1 django-allauth schema, TOTP, Email OTP, security checks).
 // Prints found errors, prints nothing and exits with 0 if everything is OK.
 
 namespace Adminer {
@@ -10,8 +10,11 @@ namespace Adminer {
 	class Plugin {
 		protected $translations = array();
 
-		function lang($text) {
-			return $text;
+		function lang($text, $arg = null) {
+			if ($arg !== null) {
+				return str_replace('%s', (string) $arg, (string) $text);
+			}
+			return (string) $text;
 		}
 	}
 
@@ -91,7 +94,7 @@ namespace {
 	$_SESSION = array();
 	check_otp($multiDevice->otpValid('pgsql', '', 'anyone', $backupCode, true, $now), 'Backup device code accepted');
 
-	// 3. Per-driver & per-user JSON secrets file with multiple devices
+	// 3. Per-driver & per-user legacy v0 JSON secrets file with multiple devices
 	$tmp = tempnam(sys_get_temp_dir(), 'adminer_otp_') . '.json';
 	file_put_contents($tmp, json_encode(array(
 		'psql' => array(
@@ -108,7 +111,7 @@ namespace {
 	check_otp(!$plugin->userRequiresOtp('server', '', 'alice_db'), 'alice_db is not 2FA on mysql/server');
 	check_otp($plugin->userRequiresOtp('server', '', 'bob_db'), 'bob_db requires OTP on mysql/server');
 
-	// 4. Dynamic callable resolver
+	// 4. Dynamic callable resolver (legacy secret list + v1 authenticator objects)
 	$cbPlugin = new AdminerLoginOtp(function ($driver, $server, $username) use ($backupSecret) {
 		return ($driver === 'pgsql' && $username === 'alice_db' ? array($backupSecret) : array());
 	});
@@ -116,6 +119,19 @@ namespace {
 	check_otp(!$cbPlugin->userRequiresOtp('pgsql', 'PostgreSQL', 'other'), 'Callable skips OTP for non-matching user');
 	$_SESSION = array();
 	check_otp($cbPlugin->otpValid('pgsql', 'PostgreSQL', 'alice_db', $backupCode, true, $now), 'Callable validates device OTP');
+
+	$cbV1 = new AdminerLoginOtp(function ($driver, $server, $username) use ($rfcSecret) {
+		if ($username === 'v1_user') {
+			return array(
+				'required' => true,
+				'authenticators' => array(
+					array('type' => 'totp', 'active' => true, 'data' => array('secret' => 'base32:' . $rfcSecret, 'digits' => 8)),
+				),
+			);
+		}
+		return array();
+	});
+	check_otp($cbV1->otpValid('pgsql', 'PostgreSQL', 'v1_user', $cbV1->getOtp(1, '12345678901234567890', 8), false, 59), 'Callable v1 8-digit TOTP validates');
 
 	// 5. Real Adminer Post-Redirect-Get lifecycle with AdminerLoginServers
 	$_SESSION = array();
@@ -126,6 +142,7 @@ namespace {
 	$_POST = array();
 	$pGetEmpty = new AdminerLoginOtp($tmp);
 	check_otp($pGetEmpty->login('alice_db', 'pass') === 'One-Time Password required.', 'Redirected GET with empty OTP is rejected');
+	check_otp(!isset($_SESSION['otp']), 'Session OTP cleared even on empty OTP rejection');
 
 	// Wrong OTP rejected
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'alice_db', 'otp' => '000000', 'permanent' => '1'));
@@ -156,10 +173,13 @@ namespace {
 	$pNextClick = new AdminerLoginOtp($tmp);
 	check_otp($pNextClick->login('alice_db', 'pass') === null, 'Subsequent GET in verified session succeeds');
 
-	// Logout clears otp_verified
+	// Logout clears otp_verified, otp_email, and otp_email_cooldown
+	$_SESSION['otp_email'] = array('x' => array('hash' => 'y'));
+	$_SESSION['otp_email_cooldown'] = array('x' => 123);
 	$_POST = array('logout' => '1');
 	new AdminerLoginOtp($tmp);
 	$_POST = array();
+	check_otp(!isset($_SESSION['otp_email']) && !isset($_SESSION['otp_email_cooldown']), 'Logout clears Email OTP session state');
 	$pAfterLogout = new AdminerLoginOtp($tmp);
 	check_otp($pAfterLogout->login('alice_db', 'pass') === 'One-Time Password required.', 'Logout requires fresh OTP on next login');
 
@@ -188,7 +208,7 @@ namespace {
 	$serverBCode = $multiServer->getOtp($slot, AdminerLoginOtp::base32Decode($rfcSecret));
 	check_otp($multiServer->otpValid('pgsql', 'server-b', 'alice_db', $serverBCode, true, $now), 'Server B replay slot is isolated from Server A');
 
-	// 6. Corrupt JSON secrets file fails closed
+	// 6. Corrupt JSON and unsupported schema version fail closed
 	$corrupt = tempnam(sys_get_temp_dir(), 'adminer_otp_bad_') . '.json';
 	file_put_contents($corrupt, '{invalid-json');
 	$_SESSION = array();
@@ -196,8 +216,246 @@ namespace {
 	$pCorrupt = new AdminerLoginOtp($corrupt);
 	check_otp($pCorrupt->login('alice_db', 'pass') === '2FA configuration error.', 'Corrupt JSON secrets file fails closed');
 
+	$futureVer = tempnam(sys_get_temp_dir(), 'adminer_otp_v99_') . '.json';
+	file_put_contents($futureVer, json_encode(array('version' => 99, 'users' => array())));
+	$pFutureVer = new AdminerLoginOtp($futureVer);
+	check_otp($pFutureVer->login('alice_db', 'pass') === '2FA configuration error.', 'Unsupported config version fails closed');
+
+	// 7. Extensible v1 (django-allauth-style) JSON schema: scopes, inactive authenticators, future types
+	$v1File = tempnam(sys_get_temp_dir(), 'adminer_mfa_v1_') . '.json';
+	file_put_contents($v1File, json_encode(array(
+		'version' => 1,
+		'settings' => array(
+			'require_all' => false,
+			'totp' => array('digits' => 6, 'period' => 30, 'window' => 1),
+			'email' => array(
+				'from' => 'mfa@example.com',
+				'subject' => 'Your DB login code',
+				'digits' => 6,
+				'ttl' => 300,
+				'max_attempts' => 3,
+				'resend_cooldown' => 60,
+			),
+		),
+		'users' => array(
+			'pgsql@PostgreSQL' => array(
+				'scoped_user' => array(
+					'required' => true,
+					'authenticators' => array(
+						array('type' => 'totp', 'id' => 'disabled-dev', 'active' => false, 'data' => array('secret' => 'base32:' . $backupSecret)),
+						array('type' => 'totp', 'id' => 'active-dev', 'active' => true, 'data' => array('secret' => 'base32:' . $rfcSecret)),
+						array('type' => 'webauthn', 'id' => 'yubikey', 'active' => true, 'data' => array('credential_id' => 'abc')),
+					),
+				),
+			),
+			'pgsql' => array(
+				'email_only' => array(
+					'authenticators' => array(
+						array('type' => 'email', 'id' => 'work', 'active' => true, 'data' => array('email' => 'alice@example.com')),
+					),
+				),
+				'dual_user' => array(
+					'authenticators' => array(
+						array('type' => 'totp', 'id' => 'app', 'active' => true, 'data' => array('secret' => 'base32:' . $rfcSecret)),
+						array('type' => 'email', 'id' => 'fallback', 'active' => true, 'data' => array('email' => 'dual@example.com')),
+					),
+				),
+				'webauthn_only' => array(
+					'authenticators' => array(
+						array('type' => 'webauthn', 'id' => 'key1', 'active' => true, 'data' => array('credential_id' => 'xyz')),
+					),
+				),
+				'inactive_only' => array(
+					'authenticators' => array(
+						array('type' => 'totp', 'id' => 'old', 'active' => false, 'data' => array('secret' => 'base32:' . $rfcSecret)),
+					),
+				),
+				'bad_email_user' => array(
+					'authenticators' => array(
+						array('type' => 'email', 'id' => 'inject', 'active' => true, 'data' => array('email' => "evil@example.com\r\nBcc: attacker@evil.test")),
+					),
+				),
+			),
+			'*' => array(
+				'wildcard_dba' => array(
+					'authenticators' => array(
+						array('type' => 'totp', 'id' => 'global', 'active' => true, 'data' => array('secret' => 'base32:' . $backupSecret)),
+					),
+				),
+			),
+		),
+	)));
+
+	$_SESSION = array();
+	$_POST = array();
+	$pV1 = new AdminerLoginOtp($v1File);
+	check_otp($pV1->userRequiresOtp('pgsql', 'PostgreSQL', 'scoped_user'), 'v1 driver@server scoped user requires MFA');
+	check_otp(!$pV1->otpValid('pgsql', 'PostgreSQL', 'scoped_user', $backupCode, false, $now), 'v1 inactive TOTP authenticator is rejected');
+	check_otp($pV1->otpValid('pgsql', 'PostgreSQL', 'scoped_user', $phoneCode, false, $now), 'v1 active TOTP authenticator succeeds alongside webauthn slot');
+	check_otp($pV1->userRequiresOtp('server', 'MySQL', 'wildcard_dba'), 'v1 wildcard * scope applies to any driver');
+	check_otp($pV1->otpValid('server', 'MySQL', 'wildcard_dba', $backupCode, false, $now), 'v1 wildcard * TOTP validates');
+	check_otp(!$pV1->userRequiresOtp('pgsql', 'PostgreSQL', 'inactive_only'), 'v1 user with only inactive authenticators does not require MFA');
+	check_otp($pV1->userRequiresOtp('pgsql', 'PostgreSQL', 'webauthn_only'), 'v1 user with only unsupported future authenticator requires MFA');
+	check_otp($pV1->login('webauthn_only', 'pass') === 'No supported MFA method configured.', 'v1 user with only future webauthn authenticator fails closed');
+
+	// 8. Email OTP lifecycle: masking, HMAC storage, resend cooldown, max attempts, cooldown after exhaustion, expiry, single-use, fail-closed
+	check_otp(AdminerLoginOtp::maskEmail('alice@example.com') === 'al***@example.com', 'maskEmail masks standard address');
+	check_otp(AdminerLoginOtp::maskEmail('ab@example.com') === 'a***@example.com', 'maskEmail masks 2-char local-part');
+	check_otp(AdminerLoginOtp::maskEmail('a@example.com') === '***@example.com', 'maskEmail masks 1-char local-part');
+
+	$fakeTime = 1700001000;
+	$sentEmails = array();
+	$sendShouldSucceed = true;
+	$emailOptions = array(
+		'clock' => function () use (&$fakeTime) {
+			return $fakeTime;
+		},
+		'mail_sender' => function ($to, $subject, $body, $headers) use (&$sentEmails, &$sendShouldSucceed) {
+			$sentEmails[] = array('to' => $to, 'subject' => $subject, 'body' => $body, 'headers' => $headers);
+			return $sendShouldSucceed;
+		},
+	);
+
+	// 8a. Header injection in recipient email fails closed and never invokes mail_sender
+	$_SESSION = array();
+	$_POST = array();
+	$pEmail = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pEmail->login('bad_email_user', 'pass') === '2FA configuration error.', 'CRLF-injected email address fails closed');
+	check_otp(count($sentEmails) === 0, 'CRLF-injected email never invokes mail_sender');
+
+	// 8b. Mail send failure fails closed and stores no challenge
+	$sendShouldSucceed = false;
+	$_SESSION = array();
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pFailSend = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pFailSend->login('email_only', 'pass') === 'Failed to send verification code.', 'Mail delivery failure fails closed');
+	check_otp(empty($_SESSION['otp_email']), 'Failed email delivery stores no challenge in session');
+
+	// 8c. Empty OTP triggers Email OTP send, stores HMAC (never plaintext), respects resend_cooldown
+	$sendShouldSucceed = true;
+	$sentEmails = array();
+	$_SESSION = array();
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '', 'permanent' => '1'));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp(!isset($_POST['auth']['permanent']), 'Permanent login stripped when Email OTP is empty');
+	$_POST = array();
+	$pEmailSend = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$sendMsg = $pEmailSend->login('email_only', 'pass');
+	check_otp($sendMsg === 'Verification code sent to al***@example.com.', 'Empty OTP sends verification code with masked recipient');
+	check_otp(count($sentEmails) === 1 && $sentEmails[0]['to'] === 'alice@example.com', 'Exactly one email sent to alice@example.com');
+	check_otp($sentEmails[0]['headers']['From'] === 'mfa@example.com', 'Email From header loaded from v1 settings.email');
+	check_otp($sentEmails[0]['headers']['Auto-Submitted'] === 'auto-generated', 'Email sets Auto-Submitted header');
+	$matchedCode = preg_match('/\b(\d{6})\b/', $sentEmails[0]['body'], $m) ? $m[1] : '';
+	check_otp(strlen($matchedCode) === 6, 'Email body contains 6-digit verification code');
+	check_otp(strpos(json_encode($_SESSION), $matchedCode) === false, 'Plaintext Email OTP is never stored in $_SESSION');
+
+	// Immediate second empty submit blocked by resend_cooldown (60s)
+	$fakeTime += 20;
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pCooldown = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$cooldownMsg = $pCooldown->login('email_only', 'pass');
+	check_otp(strpos($cooldownMsg, 'already sent to al***@example.com') !== false, 'Resend within cooldown is rate-limited');
+	check_otp(count($sentEmails) === 1, 'No duplicate email sent during cooldown');
+
+	// 8d. Wrong attempts increment counter & exhaust challenge at max_attempts (3)
+	for ($attempt = 1; $attempt <= 2; $attempt++) {
+		$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '999999'));
+		new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+		$_POST = array();
+		$pBad = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+		check_otp($pBad->login('email_only', 'pass') === 'Invalid OTP.', "Wrong Email OTP attempt $attempt returns Invalid OTP");
+	}
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '999999'));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pExhaust = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp(strpos($pExhaust->login('email_only', 'pass'), 'Too many invalid verification attempts') !== false, '3rd wrong attempt exhausts Email OTP challenge');
+	check_otp(empty($_SESSION['otp_email']["pgsql\0PostgreSQL\0email_only"]), 'Exhausted Email OTP challenge is deleted from session');
+
+	// Exhausting challenge must NOT bypass resend_cooldown
+	$fakeTime += 10; // still 30s < 60s cooldown
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pCooldownAfterExhaust = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp(strpos($pCooldownAfterExhaust->login('email_only', 'pass'), 'Please wait before requesting a new verification code') !== false, 'Cooldown still enforced after challenge exhaustion');
+	check_otp(count($sentEmails) === 1, 'No email sent after exhaustion within cooldown');
+
+	// 8e. After cooldown elapses, new code is sent; expiry rejects it after TTL (300s)
+	$fakeTime += 40; // 70s > 60s cooldown
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pResend = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pResend->login('email_only', 'pass') === 'Verification code sent to al***@example.com.', 'New Email OTP sent after cooldown');
+	check_otp(count($sentEmails) === 2, 'Second email sent after cooldown');
+	$code2 = preg_match('/\b(\d{6})\b/', $sentEmails[1]['body'], $m2) ? $m2[1] : '';
+
+	$fakeTime += 301; // > 300s TTL
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code2));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pExpired = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp(strpos($pExpired->login('email_only', 'pass'), 'Verification code expired') !== false, 'Expired Email OTP is rejected');
+
+	// 8f. Valid Email OTP logs in, deletes challenge (single-use), and allows subsequent GET clicks
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pSend3 = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pSend3->login('email_only', 'pass') === 'Verification code sent to al***@example.com.', 'Third Email OTP sent after expiry');
+	$code3 = preg_match('/\b(\d{6})\b/', $sentEmails[2]['body'], $m3) ? $m3[1] : '';
+
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code3));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pVerify3 = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pVerify3->login('email_only', 'pass') === null, 'Valid Email OTP allows login');
+	check_otp(empty($_SESSION['otp_email']["pgsql\0PostgreSQL\0email_only"]), 'Email OTP challenge deleted on success (single-use)');
+	check_otp(!empty($_SESSION['otp_verified']["pgsql\0PostgreSQL\0email_only"]), 'Session marked verified after Email OTP');
+
+	// Replay of same Email OTP after logout fails
+	$_POST = array('logout' => '1');
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code3));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pReplay = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pReplay->login('email_only', 'pass') === 'Invalid OTP.', 'Used Email OTP cannot be replayed');
+
+	// 8g. Dual TOTP + Email user: submitting valid TOTP logs in directly WITHOUT sending an email
+	$sentEmails = array();
+	$_SESSION = array();
+	$dualTotpCode = $pV1->getOtp((int) floor($fakeTime / 30), '12345678901234567890');
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'dual_user', 'otp' => $dualTotpCode));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pDualTotp = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pDualTotp->login('dual_user', 'pass') === null, 'Dual TOTP+Email user logs in with TOTP immediately');
+	check_otp(count($sentEmails) === 0, 'Dual user authenticating with TOTP triggers zero emails');
+
+	// Dual user submitting empty OTP receives email code instead
+	$_SESSION = array();
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'dual_user', 'otp' => ''));
+	new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	$_POST = array();
+	$pDualEmail = new AdminerLoginOtp($v1File, null, null, null, null, $emailOptions);
+	check_otp($pDualEmail->login('dual_user', 'pass') === 'Verification code sent to du***@example.com.', 'Dual user with empty OTP receives Email OTP');
+	check_otp(count($sentEmails) === 1, 'Dual user empty OTP sends one email');
+
+	// 9. Dynamic loginFormField digits range when email digits differ from TOTP digits
+	$p8Digits = new AdminerLoginOtp($v1File, null, 6, null, null, array('email_digits' => 8));
+	$html8 = $p8Digits->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(strpos($html8, "maxlength='8'") !== false && strpos($html8, "pattern='\\d{6,8}'") !== false, 'loginFormField adapts maxlength and pattern to TOTP+Email digit range');
+
 	@unlink($tmp);
 	@unlink($corrupt);
+	@unlink($futureVer);
+	@unlink($v1File);
 
 	exit($errors ? 1 : 0);
 }

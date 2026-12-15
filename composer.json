@@ -1,6 +1,6 @@
 {
     "name": "wservices/adminer-mfa",
-    "description": "Multi-factor authentication (MFA) plugins for Adminer: multi-device TOTP (RFC 6238), per-user/per-driver maps, JSON secret files, dynamic callbacks, and planned WebAuthn/passkey support.",
+    "description": "Multi-factor authentication (MFA) plugins for Adminer: extensible v1 authenticator config, multi-device TOTP (RFC 6238), Email OTP, per-user/per-driver maps, JSON config files, dynamic callbacks, and planned WebAuthn/passkey support.",
     "type": "library",
     "license": [
         "Apache-2.0",

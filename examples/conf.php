@@ -3,38 +3,50 @@
 define('ADMINER_DIR', '/usr/local/share/adminer');
 
 function adminer_drivers() {
-    return array('pgsql', 'server');
+	return array('pgsql', 'server');
 }
 
 function adminer_object() {
-    require_once ADMINER_DIR . '/plugins/login-servers.php';
-    require_once ADMINER_DIR . '/plugins/login-otp.php';
+	require_once ADMINER_DIR . '/plugins/login-servers.php';
+	require_once ADMINER_DIR . '/plugins/login-otp.php';
 
-    // Disable permanent-login cookies so fresh authentication + OTP is required per session.
-    $noPermanentLogin = new class extends Adminer\Plugin {
-        function permanentLogin(bool $create = false): string {
-            return '';
-        }
-    };
+	// Disable permanent-login cookies so fresh authentication + MFA is required per session.
+	$noPermanentLogin = new class extends Adminer\Plugin {
+		function permanentLogin(bool $create = false): string {
+			return '';
+		}
+	};
 
-    // Instantiate AdminerLoginServers BEFORE AdminerLoginOtp so $_POST["auth"]["driver"]
-    // is populated from the selected server before OTP validation runs.
-    $plugins = array(
-        $noPermanentLogin,
-        new AdminerLoginServers(array(
-            'PostgreSQL' => array(
-                'server' => '127.0.0.1:5432',
-                'driver' => 'pgsql',
-            ),
-            'MySQL' => array(
-                'server' => '127.0.0.1:3306',
-                'driver' => 'server',
-            ),
-        )),
-        new AdminerLoginOtp('/var/lib/adminer/totp_secrets.json'),
-    );
+	// Optional custom mailer (e.g. SMTP / Symfony Mailer / PHPMailer) for Email OTP.
+	// Omit 'mail_sender' to use the built-in hardened PHP mail() transport.
+	$otpOptions = array(
+		'email_from' => 'adminer@example.com',
+		/*
+		'mail_sender' => function ($to, $subject, $body, $headers) {
+			return my_smtp_send($to, $subject, $body, $headers);
+		},
+		*/
+	);
 
-    return new Adminer\Plugins($plugins);
+	// Instantiate AdminerLoginServers BEFORE AdminerLoginOtp so $_POST["auth"]["driver"]
+	// is populated from the selected server before MFA validation runs.
+	// Supports both the extensible v1 schema (mfa_config.json) and legacy v0 totp_secrets.json.
+	$plugins = array(
+		$noPermanentLogin,
+		new AdminerLoginServers(array(
+			'PostgreSQL' => array(
+				'server' => '127.0.0.1:5432',
+				'driver' => 'pgsql',
+			),
+			'MySQL' => array(
+				'server' => '127.0.0.1:3306',
+				'driver' => 'server',
+			),
+		)),
+		new AdminerLoginOtp('/var/lib/adminer/mfa_config.json', null, null, null, null, $otpOptions),
+	);
+
+	return new Adminer\Plugins($plugins);
 }
 
 include ADMINER_DIR . '/adminer.php';

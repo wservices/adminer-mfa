@@ -2,6 +2,45 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.2.0 (2026-12-15)
+
+### Added
+
+- **Extensible v1 configuration schema (`django-allauth`-style `Authenticator`
+  model)** in `plugins/login-otp.php` (`version: 1`, `settings`, `users` scoped
+  by `driver@server`, `driver`, or `*`, with typed
+  `{type, id, label, active, data}` authenticators) while maintaining 100%
+  backwards-compatible fallback for all v0 formats.
+- **Email OTP (`type: "email"`)** authentication support:
+  - Triggers only after `Driver::connect()` validates the database password.
+  - CSPRNG OTP generation (`random_int`), HMAC-SHA256 + 256-bit random nonce
+    session storage (never stores plaintext codes in `$_SESSION`), single-use
+    consumption, TTL expiry, per-challenge `max_attempts` lockout, and
+    `resend_cooldown` enforcement (retained even after challenge exhaustion).
+  - Masked email display (`Adminer\h()` escaped), CRLF/header/sendmail `-f`
+    injection defenses, `Auto-Submitted: auto-generated` headers, and pluggable
+    `mail_sender` callable via constructor `$options`.
+  - Seamless dual-factor flow when a user has both `totp` and `email`
+    authenticators configured.
+- Forward-compatible handling for future authenticator types (`webauthn`,
+  `recovery_codes`, etc.) with fail-closed behavior when a user has only
+  unsupported authenticators or an unsupported config `version`.
+- `examples/mfa_config.json.example` and expanded unit test suite covering v1
+  schema, Email OTP lifecycle, and security controls.
+
+### Security & Style
+
+- Clamped TOTP/Email numeric parameters (`digits`, `period`, `window`, `ttl`,
+  `max_attempts`, `resend_cooldown`) to prevent overflow and DoS.
+- Cached config loading per request with regular-file (`is_file`) and 10 MiB
+  size cap to eliminate in-request TOCTOU.
+- Cleared pending `$_SESSION["otp"]` on all `login()` exit paths, cleared
+  Email OTP session state on logout, and gated logout clearing on CSRF token
+  verification when `Adminer\verify_token()` is available.
+- Fixed `examples/conf.php` indentation to tabs; verified all PHP files pass
+  Adminer's official `conf/phpcs.xml` coding standard with 0 errors and 0
+  warnings.
+
 ## 0.1.0 (2026-12-15)
 
 ### Added

@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "settings": {
+    "require_all": false,
+    "totp": {
+      "digits": 6,
+      "period": 30,
+      "window": 1
+    },
+    "email": {
+      "from": "adminer@example.com",
+      "subject": "Adminer verification code",
+      "body": "Your Adminer one-time verification code is: {code}\n\nThis code expires in {minutes} minutes.",
+      "digits": 6,
+      "ttl": 300,
+      "max_attempts": 5,
+      "resend_cooldown": 60
+    }
+  },
+  "users": {
+    "pgsql": {
+      "alice_db": {
+        "required": true,
+        "authenticators": [
+          {
+            "type": "totp",
+            "id": "panel",
+            "label": "Control Panel",
+            "active": true,
+            "data": {
+              "secret": "base32:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+              "digits": 6,
+              "period": 30
+            }
+          },
+          {
+            "type": "totp",
+            "id": "phone",
+            "label": "Authenticator App",
+            "active": true,
+            "data": {
+              "secret": "base32:GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+            }
+          },
+          {
+            "type": "email",
+            "id": "work-email",
+            "label": "Work Email",
+            "active": true,
+            "data": {
+              "email": "alice@example.com"
+            }
+          }
+        ]
+      }
+    },
+    "pgsql@prod-db.internal:5432": {
+      "ops_admin": {
+        "required": true,
+        "authenticators": [
+          {
+            "type": "totp",
+            "id": "ops-totp",
+            "label": "Ops TOTP",
+            "active": true,
+            "data": {
+              "secret": "base32:MFRGGZDFMZTWQ2LKMFRGGZDFMZTWQ2LK"
+            }
+          },
+          {
+            "type": "webauthn",
+            "id": "yubikey-5",
+            "label": "YubiKey 5C (forward-compatible slot)",
+            "active": true,
+            "data": {
+              "credential_id": "base64url-credential-id",
+              "public_key": "base64url-cose-public-key"
+            }
+          },
+          {
+            "type": "recovery_codes",
+            "id": "backup-codes",
+            "active": true,
+            "data": {
+              "algorithm": "sha256",
+              "hashes": []
+            }
+          }
+        ]
+      }
+    },
+    "mysql": {
+      "bob_db": {
+        "authenticators": [
+          {
+            "type": "email",
+            "id": "primary-email",
+            "label": "Email OTP",
+            "active": true,
+            "data": {
+              "email": "bob@example.com"
+            }
+          }
+        ]
+      }
+    },
+    "*": {
+      "global_dba": {
+        "authenticators": [
+          {
+            "type": "totp",
+            "id": "dba-totp",
+            "active": true,
+            "data": {
+              "secret": "base32:GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
