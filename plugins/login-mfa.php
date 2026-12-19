@@ -44,7 +44,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param int|null $digits number of TOTP digits (default 6, range 6..8)
 	* @param int|null $period TOTP time step in seconds (default 30)
 	* @param int|null $window allowed +/- time-step skew (default 1, range 0..10)
-	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown)
+	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown, otp_help)
 	*/
 	function __construct(
 		#[\SensitiveParameter]
@@ -100,13 +100,86 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$minDigits = min($totpDigits, $emailDigits);
 			$maxDigits = max($totpDigits, $emailDigits);
 			$pattern = ($minDigits === $maxDigits ? '\\d{' . $minDigits . '}' : '\\d{' . $minDigits . ',' . $maxDigits . '}');
+			$helpHtml = $this->renderOtpHelp();
 			return $heading . $value . "\n"
 				. "<tr><th><abbr title='" . $this->lang('One Time Password') . "'>OTP</abbr>"
 				. "<td><input type='text' name='auth[otp]' value=''"
 				. " size='" . $maxDigits . "' autocomplete='one-time-code' inputmode='numeric'"
-				. " maxlength='" . $maxDigits . "' pattern='" . $pattern . "'>\n"
+				. " maxlength='" . $maxDigits . "' pattern='" . $pattern . "'"
+				. ($helpHtml !== '' ? " aria-describedby='otp-help'" : "")
+				. ">" . $helpHtml . "\n"
 			;
 		}
+	}
+
+	/** Render optional help text (and optional safe http/https link) directly under the OTP input.
+	* Accepts a plain string, a structured array ['text' => ..., 'link_text' => ..., 'link_url' => ..., 'target_blank' => true],
+	* or (via constructor $options only) a callable returning either of those or null.
+	* @return string safe HTML snippet or empty string
+	*/
+	private function renderOtpHelp() {
+		$help = null;
+		if (array_key_exists('otp_help', $this->options)) {
+			$help = $this->options['otp_help'];
+			if (is_callable($help)) {
+				$help = call_user_func($help);
+			}
+		} elseif (isset($this->loadedSettings['otp_help'])) {
+			// JSON config may only supply static string or structured array (never callables)
+			$candidate = $this->loadedSettings['otp_help'];
+			if (is_string($candidate) || is_array($candidate)) {
+				$help = $candidate;
+			}
+		}
+
+		if (is_string($help)) {
+			$text = trim($help);
+			if ($text === '') {
+				return '';
+			}
+			return "\n<div class='otp-help' id='otp-help'><small>" . Adminer\h($text) . "</small></div>";
+		}
+
+		if (!is_array($help)) {
+			return '';
+		}
+
+		$text = (isset($help['text']) && is_string($help['text']) ? trim($help['text']) : '');
+		$linkText = (isset($help['link_text']) && is_string($help['link_text']) ? trim($help['link_text']) : '');
+		$linkUrl = (isset($help['link_url']) && is_string($help['link_url']) ? trim($help['link_url']) : '');
+		$targetBlank = (array_key_exists('target_blank', $help) ? (bool) $help['target_blank'] : true);
+
+		$linkHtml = '';
+		if ($linkText !== '' && $linkUrl !== '' && preg_match('~^https?://[^\s\x00-\x1f\x7f]+$~i', $linkUrl)) {
+			$linkHtml = "<a href='" . Adminer\h($linkUrl) . "'"
+				. ($targetBlank ? " target='_blank' rel='noreferrer noopener'" : "")
+				. ">" . Adminer\h($linkText) . "</a>";
+		}
+
+		$inner = '';
+		if ($text !== '') {
+			$escapedText = Adminer\h($text);
+			if ($linkHtml !== '') {
+				$pos = strpos($escapedText, '%s');
+				if ($pos !== false) {
+					$inner = substr_replace($escapedText, $linkHtml, $pos, 2);
+				} else {
+					$inner = $escapedText . ' ' . $linkHtml;
+				}
+			} elseif ($linkText !== '' && strpos($escapedText, '%s') !== false) {
+				$pos = strpos($escapedText, '%s');
+				$inner = substr_replace($escapedText, Adminer\h($linkText), $pos, 2);
+			} else {
+				$inner = $escapedText;
+			}
+		} elseif ($linkHtml !== '') {
+			$inner = $linkHtml;
+		}
+
+		if ($inner === '') {
+			return '';
+		}
+		return "\n<div class='otp-help' id='otp-help'><small>" . $inner . "</small></div>";
 	}
 
 	function login(

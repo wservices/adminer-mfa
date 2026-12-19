@@ -2,6 +2,18 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.0 (2026-12-19)
+
+### Added
+
+- Optional `otp_help` setting (via constructor `$options['otp_help']` or v1
+  JSON `settings.otp_help`) to render a short help hint and optional safe
+  `http(s)` link directly underneath the OTP input field (`<div class='otp-help'
+  id='otp-help'>` with `aria-describedby='otp-help'`).
+- Supports plain strings, structured `['text', 'link_text', 'link_url',
+  'target_blank']` arrays with `%s` link placement for locale-independent word
+  order, and lazy PHP callables via `$options` (never invoked from JSON).
+
 ## 0.2.1 (2026-12-15)
 
 ### Changed

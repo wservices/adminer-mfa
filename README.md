@@ -155,6 +155,22 @@ new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, 
 ));
 ```
 
+### Optional OTP Help Text (`otp_help`)
+
+Display a short hint (and optional `http://`/`https://` link) directly under the OTP input field via `$options['otp_help']` (or `settings.otp_help` in a v1 JSON file). All text and URLs are escaped with `Adminer\h()` and non-`http(s)` links are rejected:
+
+```php
+new AdminerLoginMfa('/var/lib/adminer/mfa_config.json', null, null, null, null, array(
+	'otp_help' => array(
+		'text' => 'Set up or copy your OTP in the %s under "Database users".',
+		'link_text' => 'Control Panel',
+		'link_url' => 'https://panel.example.com/database',
+	),
+));
+```
+
+Pass a plain string, a structured array (`text`, `link_text`, `link_url`, optional `target_blank`), or a lazy callable returning either (useful for per-request language/brand resolution).
+
 ## Backwards-Compatible Usage Examples (v0)
 
 ### 1. Legacy single shared secret
@@ -207,7 +223,8 @@ new AdminerLoginMfa(
 	$period = null,       // int|null (seconds, defaults to JSON settings.totp.period or 30)
 	$window = null,       // int|null (0..10, defaults to JSON settings.totp.window or 1)
 	$options = array()    // array: mail_sender, email_from, email_subject, email_body,
-	                      //        email_digits, email_ttl, email_max_attempts, email_resend_cooldown
+	                      //        email_digits, email_ttl, email_max_attempts, email_resend_cooldown,
+	                      //        otp_help
 );
 ```
 

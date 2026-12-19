@@ -451,6 +451,85 @@ namespace {
 	$p8Digits = new AdminerLoginMfa($v1File, null, 6, null, null, array('email_digits' => 8));
 	$html8 = $p8Digits->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(strpos($html8, "maxlength='8'") !== false && strpos($html8, "pattern='\\d{6,8}'") !== false, 'loginFormField adapts maxlength and pattern to TOTP+Email digit range');
+	check_otp(strpos($html8, 'otp-help') === false && strpos($html8, 'aria-describedby') === false, 'No otp-help markup rendered when otp_help is unset');
+
+	// 10. Optional otp_help text & safe link directly under OTP input
+	$pHelpStr = new AdminerLoginMfa($v1File, null, null, null, null, array('otp_help' => 'Use <b>app</b> code'));
+	$htmlHelpStr = $pHelpStr->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(
+		strpos($htmlHelpStr, "aria-describedby='otp-help'") !== false
+		&& strpos($htmlHelpStr, "<div class='otp-help' id='otp-help'><small>Use &lt;b&gt;app&lt;/b&gt; code</small></div>") !== false,
+		'Plain string otp_help is HTML-escaped and linked via aria-describedby'
+	);
+
+	$pHelpArr = new AdminerLoginMfa($v1File, null, null, null, null, array(
+		'otp_help' => array(
+			'text' => 'Manage OTP in the %s under "Database users".',
+			'link_text' => 'Control Panel',
+			'link_url' => 'https://panel.djangoeurope.com/database',
+		),
+	));
+	$htmlHelpArr = $pHelpArr->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(
+		strpos($htmlHelpArr, "<div class='otp-help' id='otp-help'><small>Manage OTP in the <a href='https://panel.djangoeurope.com/database' target='_blank' rel='noreferrer noopener'>Control Panel</a> under &quot;Database users&quot;.</small></div>") !== false,
+		'Structured otp_help inserts safe link at %s placeholder'
+	);
+
+	$pHelpAppend = new AdminerLoginMfa($v1File, null, null, null, null, array(
+		'otp_help' => array(
+			'text' => 'Need a code?',
+			'link_text' => 'Open Panel',
+			'link_url' => 'https://panel.djangoviet.com/database',
+			'target_blank' => false,
+		),
+	));
+	$htmlHelpAppend = $pHelpAppend->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(
+		strpos($htmlHelpAppend, "<small>Need a code? <a href='https://panel.djangoviet.com/database'>Open Panel</a></small>") !== false,
+		'Structured otp_help without %s appends link and honors target_blank=false'
+	);
+
+	$pHelpUnsafe = new AdminerLoginMfa($v1File, null, null, null, null, array(
+		'otp_help' => array(
+			'text' => 'Open %s for OTP.',
+			'link_text' => 'Panel',
+			'link_url' => 'javascript:alert(1)',
+		),
+	));
+	$htmlHelpUnsafe = $pHelpUnsafe->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(
+		strpos($htmlHelpUnsafe, '<a ') === false
+		&& strpos($htmlHelpUnsafe, '<small>Open Panel for OTP.</small>') !== false,
+		'Unsafe non-http(s) link_url is blocked and replaced with plain link_text'
+	);
+
+	$helpCalls = 0;
+	$pHelpCallable = new AdminerLoginMfa($v1File, null, null, null, null, array(
+		'otp_help' => function () use (&$helpCalls) {
+			$helpCalls++;
+			return array(
+				'text' => 'OTP in %s.',
+				'link_text' => 'Control Panel',
+				'link_url' => 'https://panel.djangoeurope.com/database',
+			);
+		},
+	));
+	check_otp($helpCalls === 0, 'otp_help callable is evaluated lazily at render time');
+	$htmlHelpCallable = $pHelpCallable->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp($helpCalls === 1 && strpos($htmlHelpCallable, 'https://panel.djangoeurope.com/database') !== false, 'otp_help callable renders on loginFormField');
+
+	$v1HelpFile = tempnam(sys_get_temp_dir(), 'adminer_mfa_help_') . '.json';
+	file_put_contents($v1HelpFile, json_encode(array(
+		'version' => 1,
+		'settings' => array(
+			'otp_help' => 'phpinfo', // must NOT be invoked as a callable from JSON
+		),
+		'users' => array(),
+	)));
+	$pJsonHelp = new AdminerLoginMfa($v1HelpFile);
+	$htmlJsonHelp = $pJsonHelp->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
+	check_otp(strpos($htmlJsonHelp, '<small>phpinfo</small>') !== false, 'JSON settings.otp_help renders safely as text and never invokes PHP callables');
+	@unlink($v1HelpFile);
 
 	@unlink($tmp);
 	@unlink($corrupt);
