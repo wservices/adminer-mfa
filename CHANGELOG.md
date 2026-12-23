@@ -2,6 +2,53 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.4 (2026-12-23)
+
+### Security
+
+- Unconditionally strip `$_POST["auth"]["permanent"]` in `__construct()` without
+  evaluating `userRequiresOtp()` or `otpValid(..., false)`. Previously, keeping
+  `permanent` based on pre-connect OTP checks exposed an unthrottled OTP
+  verification oracle (bypassing Email OTP `max_attempts` lockout and Adminer's
+  brute-force check), unauthenticated MFA enrollment enumeration via
+  `Set-Cookie: adminer_permanent`, and permanent cookies for proxied accounts.
+- Fail closed by default on MariaDB expired passwords (`errno 1820`), matching
+  MySQL, because MariaDB also supports proxy users; add explicit opt-in
+  `$options['allow_mariadb_expired_password']` for non-proxied MariaDB setups.
+- Fail closed when a configured `.json` file is missing, unreachable, empty, or
+  exceeds the 10 MiB limit (eliminating the `filesize()` TOCTOU window), when
+  `version` is any value other than integer `1` (e.g. `"2"`), when `settings`
+  or `users` has an invalid type, or when a dynamic callback returns `false`.
+- Normalize config scope keys (`mariadb`, `postgresql`, `postgres`, mixed case,
+  server host casing, trailing FQDN dots, and default driver ports), query both
+  `session_user` and `current_user` on PostgreSQL, and match usernames
+  case-insensitively on `mssql`, `oracle`, and `firebird` (or via
+  `case_insensitive_usernames`).
+- Acquire `Adminer\restart_session()` before reading `$_SESSION` in
+  `verifyEmailOtp()`, `issueEmailOtp()`, `login()`, and `otpValid(..., true)`
+  (reserving Email OTP cooldown before SMTP I/O and wrapping locks in
+  `try`/`finally`) to close same-session TOCTOU race conditions.
+- Preserve `$_SESSION["otp_email_cooldown"]` across logout so `POST logout=1`
+  cannot reset the Email OTP resend cooldown.
+- Guard `$_POST["auth"]` with `is_array()` and scalar string checks to prevent
+  uncaught `Cannot unset string offsets` fatal errors and array-to-string
+  warnings on malformed requests.
+- Scope pending OTP inputs per `(driver, server, username)` slot, clear pending
+  OTP for opt-out users too, clear verified state for proxied login aliases on
+  re-login, bind verified sessions to an active-authenticator fingerprint (with
+  optional `session_ttl`), and call `session_regenerate_id(true)` on MFA
+  completion.
+- Track TOTP replay slots per authenticator (preventing mixed-`period` devices
+  from locking each other out), support `sha1`/`sha256`/`sha512` and reject
+  unsupported `algorithm` values, guard negative slots and empty keys in
+  `getOtp()`, enforce a minimum 10-byte decoded secret length in v1 configs,
+  and treat bare `*.json` strings as JSON file paths rather than raw secrets.
+- Tighten recipient/sender email validation (rejecting leading hyphens and
+  quoted local-parts), pass headers as an array to `mail()`, strip control
+  characters from email body template substitutions, escape the OTP `title`
+  attribute with `Adminer\h()`, validate `otp_help` link URL hosts, and widen
+  `loginFormField()` digit bounds for per-authenticator v1 overrides.
+
 ## 0.3.3 (2026-12-23)
 
 ### Security

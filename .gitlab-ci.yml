@@ -9,4 +9,4 @@ php-test:
     - php -l examples/adminer-plugins.php
     - php -l examples/conf.php
     - php -l tests/unit/login_mfa.php
-    - php tests/unit/login_mfa.php
+    - php -d error_reporting=E_ALL -d display_errors=1 tests/unit/login_mfa.php

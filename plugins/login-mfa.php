@@ -37,6 +37,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	protected $loadedConfig = null;
 	protected $loadedIsV1 = false;
 	protected $loadedSettings = array();
+	protected $normalizedScopes = null;
 
 	/** Configure MFA authenticators and verification parameters
 	* @param string|array|callable $secret raw/Base32 secret, .json path, device list, v0/v1 map, or callable($driver, $server, $username)
@@ -44,7 +45,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param int|null $digits number of TOTP digits (default 6, range 6..8)
 	* @param int|null $period TOTP time step in seconds (default 30)
 	* @param int|null $window allowed +/- time-step skew (default 1, range 0..10)
-	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown, otp_help)
+	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown, otp_help, session_ttl, case_insensitive_usernames, allow_mariadb_expired_password)
 	*/
 	function __construct(
 		#[\SensitiveParameter]
@@ -69,30 +70,45 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		$this->window = self::clampInt(($window !== null ? $window : 1), 0, 10);
 
 		if (!empty($_POST["logout"]) && $this->isLogoutRequestAuthorized()) {
-			unset($_SESSION["otp"], $_SESSION["otp_verified"], $_SESSION["otp_email"], $_SESSION["otp_email_cooldown"]);
+			unset(
+				$_SESSION["otp"],
+				$_SESSION["otp_pending"],
+				$_SESSION["otp_verified"],
+				$_SESSION["otp_verified_aliases"],
+				$_SESSION["otp_email"]
+			);
 		}
 
-		if (!empty($_POST["auth"])) {
-			$otp = (isset($_POST["auth"]["otp"]) ? trim((string) $_POST["auth"]["otp"]) : "");
-			$_SESSION["otp"] = $otp;
+		if (isset($_POST["auth"]) && is_array($_POST["auth"])) {
+			// Always strip permanent login on auth POSTs: evaluating MFA/OTP here (before DB password
+			// verification and brute-force throttling) would create an unthrottled OTP/enumeration oracle
+			// via Set-Cookie: adminer_permanent and would miss proxied DB accounts.
+			unset($_POST["auth"]["permanent"]);
+
+			$otp = trim($this->postAuthString("otp"));
 			$driver = $this->postedDriver();
 			$server = $this->postedServer();
-			$username = (isset($_POST["auth"]["username"]) ? (string) $_POST["auth"]["username"] : "");
-			// The account MySQL or MariaDB will log in can differ from the typed name; see mfaUsername()
+			$username = $this->postAuthString("username");
+			// The account MySQL, MariaDB or PostgreSQL will log in can differ from the typed name; see mfaUsername()
 			$serverName = $this->serverSideUsername($driver, $username);
+			$typedKey = $this->sessionKey($driver, $server, $username);
+			$serverKey = $this->sessionKey($driver, $server, $serverName);
+
+			if (!isset($_SESSION["otp_pending"]) || !is_array($_SESSION["otp_pending"])) {
+				$_SESSION["otp_pending"] = array();
+			}
+			$_SESSION["otp_pending"][$typedKey] = $otp;
+			if ($serverKey !== $typedKey) {
+				$_SESSION["otp_pending"][$serverKey] = $otp;
+			}
+			unset($_SESSION["otp"]);
+
 			if (isset($_SESSION["otp_verified"]) && is_array($_SESSION["otp_verified"])) {
-				unset($_SESSION["otp_verified"][$this->sessionKey($driver, $server, $username)]);
-				unset($_SESSION["otp_verified"][$this->sessionKey($driver, $server, $serverName)]);
-			}
-			$config = $this->loadConfig();
-			$mustStripPermanent = ($config === false);
-			foreach (array_unique(array($username, $serverName)) as $name) {
-				if ($this->userRequiresOtp($driver, $server, $name) && !$this->otpValid($driver, $server, $name, $otp, false)) {
-					$mustStripPermanent = true;
+				unset($_SESSION["otp_verified"][$typedKey], $_SESSION["otp_verified"][$serverKey]);
+				if (isset($_SESSION["otp_verified_aliases"][$typedKey]) && is_string($_SESSION["otp_verified_aliases"][$typedKey])) {
+					unset($_SESSION["otp_verified"][$_SESSION["otp_verified_aliases"][$typedKey]]);
+					unset($_SESSION["otp_verified_aliases"][$typedKey]);
 				}
-			}
-			if ($mustStripPermanent) {
-				unset($_POST["auth"]["permanent"]); // the permanent login is created before verifying the OTP and it would skip it forever
 			}
 		}
 	}
@@ -105,16 +121,50 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$emailDigits = $emailCfg['digits'];
 			$minDigits = min($totpDigits, $emailDigits);
 			$maxDigits = max($totpDigits, $emailDigits);
+			if ($this->loadedIsV1 && is_array($this->loadedConfig) && isset($this->loadedConfig['users']) && is_array($this->loadedConfig['users'])) {
+				$this->expandDigitRangeFromV1($this->loadedConfig['users'], $minDigits, $maxDigits);
+			}
 			$pattern = ($minDigits === $maxDigits ? '\\d{' . $minDigits . '}' : '\\d{' . $minDigits . ',' . $maxDigits . '}');
 			$helpHtml = $this->renderOtpHelp();
 			return $heading . $value . "\n"
-				. "<tr><th><abbr title='" . $this->lang('One Time Password') . "'>OTP</abbr>"
+				. "<tr><th><abbr title='" . Adminer\h($this->lang('One Time Password')) . "'>OTP</abbr>"
 				. "<td><input type='text' name='auth[otp]' value=''"
 				. " size='" . $maxDigits . "' autocomplete='one-time-code' inputmode='numeric'"
 				. " maxlength='" . $maxDigits . "' pattern='" . $pattern . "'"
 				. ($helpHtml !== '' ? " aria-describedby='otp-help'" : "")
 				. ">" . $helpHtml . "\n"
 			;
+		}
+	}
+
+	/** Widen the OTP HTML input digit range to include per-authenticator v1 overrides */
+	private function expandDigitRangeFromV1($usersMap, &$minDigits, &$maxDigits) {
+		foreach ($usersMap as $entry) {
+			if (!is_array($entry)) {
+				continue;
+			}
+			if (isset($entry['authenticators']) && is_array($entry['authenticators'])) {
+				foreach ($entry['authenticators'] as $auth) {
+					if (!is_array($auth) || (array_key_exists('active', $auth) && !$auth['active'])) {
+						continue;
+					}
+					$type = (isset($auth['type']) && is_string($auth['type']) ? strtolower(trim($auth['type'])) : '');
+					if (!isset($auth['data']) || !is_array($auth['data']) || !isset($auth['data']['digits'])) {
+						continue;
+					}
+					if ($type === 'totp') {
+						$d = self::clampInt($auth['data']['digits'], 6, 8);
+						$minDigits = min($minDigits, $d);
+						$maxDigits = max($maxDigits, $d);
+					} elseif ($type === 'email') {
+						$d = self::clampInt($auth['data']['digits'], 6, 9);
+						$minDigits = min($minDigits, $d);
+						$maxDigits = max($maxDigits, $d);
+					}
+				}
+			} else {
+				$this->expandDigitRangeFromV1($entry, $minDigits, $maxDigits);
+			}
 		}
 	}
 
@@ -156,7 +206,13 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		$targetBlank = (array_key_exists('target_blank', $help) ? (bool) $help['target_blank'] : true);
 
 		$linkHtml = '';
-		if ($linkText !== '' && $linkUrl !== '' && preg_match('~^https?://[^\s\x00-\x1f\x7f]+$~i', $linkUrl)) {
+		if (
+			$linkText !== ''
+			&& $linkUrl !== ''
+			&& preg_match('~^https?://[^\s\x00-\x1f\x7f]+$~i', $linkUrl)
+			&& is_string(parse_url($linkUrl, PHP_URL_HOST))
+			&& parse_url($linkUrl, PHP_URL_HOST) !== ''
+		) {
 			$linkHtml = "<a href='" . Adminer\h($linkUrl) . "'"
 				. ($targetBlank ? " target='_blank' rel='noreferrer noopener'" : "")
 				. ">" . Adminer\h($linkText) . "</a>";
@@ -199,36 +255,48 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		$server = (defined('Adminer\\SERVER') ? (string) constant('Adminer\\SERVER') : '');
 		$typed = (string) $login;
 
+		$typedKey = $this->sessionKey($driver, $server, $typed);
+
 		$config = $this->loadConfig();
 		if ($config === false || $driver === '') {
-			$this->clearPendingOtpInput($this->sessionKey($driver, $server, $typed), false);
+			$this->clearPendingOtpInput($typedKey, $typedKey, false);
 			return $this->lang('2FA configuration error.');
 		}
 
 		$username = $this->mfaUsername($driver, $server, $typed);
 		if ($username === null) {
 			// The logged-in account could not be read, so neither can its MFA settings: fail closed
-			$this->clearPendingOtpInput($this->sessionKey($driver, $server, $typed), false);
+			$this->clearPendingOtpInput($typedKey, $typedKey, false);
 			return $this->lang('2FA configuration error.');
 		}
 		$slotKey = $this->sessionKey($driver, $server, $username);
 
 		$userConfig = $this->resolveUserConfig($driver, $server, $username);
+		if (!empty($userConfig['error'])) {
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
+			return $this->lang('2FA configuration error.');
+		}
 		if (!$this->userConfigRequiresMfa($userConfig)) {
+			if ($this->hasPendingOtpInput($slotKey, $typedKey)) {
+				$this->clearPendingOtpInput($slotKey, $typedKey, false);
+			}
 			return;
 		}
 
-		if (!isset($_SESSION["otp"]) && !empty($_SESSION["otp_verified"][$slotKey])) {
+		$activeAuths = $this->filterActiveAuthenticators($userConfig['authenticators']);
+		$authFingerprint = $this->authenticatorFingerprint($activeAuths);
+		$hasPendingOtp = $this->hasPendingOtpInput($slotKey, $typedKey);
+
+		if (!$hasPendingOtp && $this->isSessionOtpVerified($slotKey, $authFingerprint)) {
 			return;
 		}
 
-		$otp = (isset($_SESSION["otp"]) ? trim((string) $_SESSION["otp"]) : "");
+		$otp = $this->readPendingOtpInput($slotKey, $typedKey);
 		$totpAuths = $this->filterAuthenticatorsByType($userConfig['authenticators'], 'totp');
 		$emailAuths = $this->filterAuthenticatorsByType($userConfig['authenticators'], 'email');
-		$activeAuths = $this->filterActiveAuthenticators($userConfig['authenticators']);
 
 		if (empty($totpAuths) && empty($emailAuths)) {
-			$this->clearPendingOtpInput($slotKey, true);
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
 			if (!empty($activeAuths)) {
 				return $this->lang('No supported MFA method configured.');
 			}
@@ -237,32 +305,34 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 		if ($otp === "") {
 			if (!empty($emailAuths)) {
-				return $this->issueEmailOtp($slotKey, $driver, $server, $username, $emailAuths);
+				return $this->issueEmailOtp($slotKey, $typedKey, $driver, $server, $username, $emailAuths);
 			}
-			$this->clearPendingOtpInput($slotKey, false);
+			$this->clearPendingOtpInput($slotKey, $typedKey, false);
 			return $this->lang('One-Time Password required.');
 		}
 
-		$matchedSlot = $this->matchTotpSlot($driver, $server, $username, $otp, null, $totpAuths);
-		if ($matchedSlot !== null) {
+		if (!empty($totpAuths)) {
 			Adminer\restart_session();
-			unset($_SESSION["otp"]);
-			if (isset($_SESSION["otp_email"]) && is_array($_SESSION["otp_email"])) {
-				unset($_SESSION["otp_email"][$slotKey]);
+			try {
+				$matched = $this->matchTotpSlot($driver, $server, $username, $otp, null, $totpAuths);
+				if ($matched !== null) {
+					$this->unsetPendingOtpKeys($slotKey, $typedKey);
+					if (isset($_SESSION["otp_email"]) && is_array($_SESSION["otp_email"])) {
+						unset($_SESSION["otp_email"][$slotKey]);
+					}
+					if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
+						unset($_SESSION["otp_email_cooldown"][$slotKey]);
+					}
+					if (!isset($_SESSION["otp_last_slot"]) || !is_array($_SESSION["otp_last_slot"])) {
+						$_SESSION["otp_last_slot"] = array();
+					}
+					$_SESSION["otp_last_slot"][$matched['key']] = $matched['slot'];
+					$this->markSessionOtpVerified($slotKey, $typedKey, $authFingerprint);
+					return;
+				}
+			} finally {
+				Adminer\stop_session();
 			}
-			if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
-				unset($_SESSION["otp_email_cooldown"][$slotKey]);
-			}
-			if (!isset($_SESSION["otp_last_slot"]) || !is_array($_SESSION["otp_last_slot"])) {
-				$_SESSION["otp_last_slot"] = array();
-			}
-			$_SESSION["otp_last_slot"][$slotKey] = $matchedSlot;
-			if (!isset($_SESSION["otp_verified"]) || !is_array($_SESSION["otp_verified"])) {
-				$_SESSION["otp_verified"] = array();
-			}
-			$_SESSION["otp_verified"][$slotKey] = true;
-			Adminer\stop_session();
-			return;
 		}
 
 		$emailStatus = 'none';
@@ -270,20 +340,20 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$emailStatus = $this->verifyEmailOtp($slotKey, $otp, true);
 			if ($emailStatus === 'valid') {
 				Adminer\restart_session();
-				unset($_SESSION["otp"]);
-				if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
-					unset($_SESSION["otp_email_cooldown"][$slotKey]);
+				try {
+					$this->unsetPendingOtpKeys($slotKey, $typedKey);
+					if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
+						unset($_SESSION["otp_email_cooldown"][$slotKey]);
+					}
+					$this->markSessionOtpVerified($slotKey, $typedKey, $authFingerprint);
+				} finally {
+					Adminer\stop_session();
 				}
-				if (!isset($_SESSION["otp_verified"]) || !is_array($_SESSION["otp_verified"])) {
-					$_SESSION["otp_verified"] = array();
-				}
-				$_SESSION["otp_verified"][$slotKey] = true;
-				Adminer\stop_session();
 				return;
 			}
 		}
 
-		$this->clearPendingOtpInput($slotKey, true);
+		$this->clearPendingOtpInput($slotKey, $typedKey, true);
 		if ($emailStatus === 'expired') {
 			return $this->lang('Verification code expired. Submit with an empty OTP to request a new code.');
 		}
@@ -328,17 +398,28 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		}
 
 		$userConfig = $this->resolveUserConfig($driver, $server, $username);
+		if (!empty($userConfig['error'])) {
+			return false;
+		}
 		$totpAuths = $this->filterAuthenticatorsByType($userConfig['authenticators'], 'totp');
-		$matchedSlot = $this->matchTotpSlot($driver, $server, $username, $code, $now, $totpAuths);
-		if ($matchedSlot !== null) {
+		if (!empty($totpAuths)) {
 			if ($consume) {
-				$slotKey = $this->sessionKey($driver, $server, $username);
-				if (!isset($_SESSION["otp_last_slot"]) || !is_array($_SESSION["otp_last_slot"])) {
-					$_SESSION["otp_last_slot"] = array();
+				Adminer\restart_session();
+				try {
+					$matched = $this->matchTotpSlot($driver, $server, $username, $code, $now, $totpAuths);
+					if ($matched !== null) {
+						if (!isset($_SESSION["otp_last_slot"]) || !is_array($_SESSION["otp_last_slot"])) {
+							$_SESSION["otp_last_slot"] = array();
+						}
+						$_SESSION["otp_last_slot"][$matched['key']] = $matched['slot'];
+						return true;
+					}
+				} finally {
+					Adminer\stop_session();
 				}
-				$_SESSION["otp_last_slot"][$slotKey] = $matchedSlot;
+			} elseif ($this->matchTotpSlot($driver, $server, $username, $code, $now, $totpAuths) !== null) {
+				return true;
 			}
-			return true;
 		}
 
 		$emailAuths = $this->filterAuthenticatorsByType($userConfig['authenticators'], 'email');
@@ -353,22 +434,31 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param int $timeSlot
 	* @param string|null $secret raw binary secret (defaults to legacy single secret)
 	* @param int|null $digits number of digits (defaults to configured TOTP digits)
+	* @param string $algorithm HMAC hash algorithm ('sha1', 'sha256', or 'sha512')
 	* @return string
 	*/
 	function getOtp(
 		$timeSlot,
 		#[\SensitiveParameter]
 		$secret = null,
-		$digits = null
+		$digits = null,
+		$algorithm = 'sha1'
 	) {
 		if ($secret === null) {
 			$secret = (is_string($this->secret) ? $this->decodeSecret($this->secret) : '');
 		}
+		if (!is_string($secret) || $secret === '' || $timeSlot < 0) {
+			return '';
+		}
+		$algo = strtolower(trim((string) $algorithm));
+		if ($algo !== 'sha1' && $algo !== 'sha256' && $algo !== 'sha512') {
+			return '';
+		}
 		$numDigits = ($digits !== null ? self::clampInt($digits, 6, 8) : $this->getEffectiveTotpDigits());
-		$high = ($timeSlot >> 32) & 0xFFFFFFFF;
+		$high = (PHP_INT_SIZE >= 8 ? (($timeSlot >> 32) & 0xFFFFFFFF) : 0);
 		$low = $timeSlot & 0xFFFFFFFF;
 		$data = pack('NN', $high, $low);
-		$hash = hash_hmac('sha1', $data, $secret, true);
+		$hash = hash_hmac($algo, $data, $secret, true);
 		$offset = ord(substr($hash, -1)) & 0xF;
 		$unpacked = unpack('N', substr($hash, $offset, 4));
 		$code = ($unpacked[1] & 0x7FFFFFFF) % (int) pow(10, $numDigits);
@@ -460,6 +550,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 	/** Issue (or rate-limit re-issuance of) an Email OTP challenge after DB password verification
 	* @param string $slotKey
+	* @param string $typedKey
 	* @param string $driver
 	* @param string $server
 	* @param string $username
@@ -467,7 +558,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param int|null $now
 	* @return string HTML message rendered on Adminer login form
 	*/
-	private function issueEmailOtp($slotKey, $driver, $server, $username, $emailAuths, $now = null) {
+	private function issueEmailOtp($slotKey, $typedKey, $driver, $server, $username, $emailAuths, $now = null) {
 		$now = ($now !== null ? (int) $now : $this->now());
 		$emailCfg = $this->getEmailSettings($emailAuths[0]['data']);
 
@@ -482,7 +573,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			}
 		}
 		if (empty($recipients)) {
-			$this->clearPendingOtpInput($slotKey, true);
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
 			return $this->lang('2FA configuration error.');
 		}
 
@@ -492,25 +583,43 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		}
 		$maskedDisplay = implode(', ', $maskedList);
 
-		$existing = (isset($_SESSION["otp_email"][$slotKey]) && is_array($_SESSION["otp_email"][$slotKey]) ? $_SESSION["otp_email"][$slotKey] : null);
-		$isActive = false;
-		$lastSent = (isset($_SESSION["otp_email_cooldown"][$slotKey]) ? (int) $_SESSION["otp_email_cooldown"][$slotKey] : 0);
-		if ($existing !== null) {
-			$expires = (isset($existing['expires']) ? (int) $existing['expires'] : 0);
-			$sentAt = (isset($existing['sent_at']) ? (int) $existing['sent_at'] : 0);
-			$attempts = (isset($existing['attempts']) ? (int) $existing['attempts'] : 0);
-			$maxAttempts = (isset($existing['max_attempts']) ? (int) $existing['max_attempts'] : $emailCfg['max_attempts']);
-			$isActive = ($now <= $expires) && ($attempts < $maxAttempts);
-			if ($sentAt > $lastSent) {
-				$lastSent = $sentAt;
+		// Lock and inspect session state BEFORE network/SMTP I/O, reserving the cooldown slot to
+		// prevent concurrent same-session requests from bypassing resend_cooldown.
+		$hadPreviousCooldown = false;
+		$previousCooldown = 0;
+		Adminer\restart_session();
+		try {
+			$existing = (isset($_SESSION["otp_email"][$slotKey]) && is_array($_SESSION["otp_email"][$slotKey]) ? $_SESSION["otp_email"][$slotKey] : null);
+			$isActive = false;
+			$lastSent = (isset($_SESSION["otp_email_cooldown"][$slotKey]) ? (int) $_SESSION["otp_email_cooldown"][$slotKey] : 0);
+			if ($existing !== null) {
+				$expires = (isset($existing['expires']) ? (int) $existing['expires'] : 0);
+				$sentAt = (isset($existing['sent_at']) ? (int) $existing['sent_at'] : 0);
+				$attempts = (isset($existing['attempts']) ? (int) $existing['attempts'] : 0);
+				$maxAttempts = (isset($existing['max_attempts']) ? (int) $existing['max_attempts'] : $emailCfg['max_attempts']);
+				$isActive = ($now <= $expires) && ($attempts < $maxAttempts);
+				if ($sentAt > $lastSent) {
+					$lastSent = $sentAt;
+				}
 			}
-		}
-		if ($lastSent > 0 && $emailCfg['resend_cooldown'] > 0 && ($now - $lastSent) < $emailCfg['resend_cooldown']) {
-			$this->clearPendingOtpInput($slotKey, false);
-			if ($isActive) {
-				return $this->lang('Verification code already sent to %s. Please wait before requesting a new code.', Adminer\h($maskedDisplay));
+			if ($lastSent > 0 && $emailCfg['resend_cooldown'] > 0 && ($now - $lastSent) < $emailCfg['resend_cooldown']) {
+				$this->unsetPendingOtpKeys($slotKey, $typedKey);
+				if ($isActive) {
+					return $this->lang('Verification code already sent to %s. Please wait before requesting a new code.', Adminer\h($maskedDisplay));
+				}
+				return $this->lang('Please wait before requesting a new verification code.');
 			}
-			return $this->lang('Please wait before requesting a new verification code.');
+
+			if (!isset($_SESSION["otp_email_cooldown"]) || !is_array($_SESSION["otp_email_cooldown"])) {
+				$_SESSION["otp_email_cooldown"] = array();
+			}
+			if (array_key_exists($slotKey, $_SESSION["otp_email_cooldown"])) {
+				$hadPreviousCooldown = true;
+				$previousCooldown = (int) $_SESSION["otp_email_cooldown"][$slotKey];
+			}
+			$_SESSION["otp_email_cooldown"][$slotKey] = $now;
+		} finally {
+			Adminer\stop_session();
 		}
 
 		$digits = $emailCfg['digits'];
@@ -523,9 +632,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			'{code}' => $code,
 			'{minutes}' => (string) $minutes,
 			'{ttl}' => (string) $emailCfg['ttl'],
-			'{username}' => $username,
-			'{server}' => $server,
-			'{driver}' => $driver,
+			'{username}' => $this->sanitizeHeaderValue($username),
+			'{server}' => $this->sanitizeHeaderValue($server),
+			'{driver}' => $this->sanitizeHeaderValue($driver),
 		));
 
 		$delivered = 0;
@@ -536,29 +645,38 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		}
 
 		Adminer\restart_session();
-		unset($_SESSION["otp"]);
-		if ($delivered === 0) {
+		try {
+			$this->unsetPendingOtpKeys($slotKey, $typedKey);
+			if ($delivered === 0) {
+				if (isset($_SESSION["otp_email_cooldown"][$slotKey]) && (int) $_SESSION["otp_email_cooldown"][$slotKey] === $now) {
+					if ($hadPreviousCooldown) {
+						$_SESSION["otp_email_cooldown"][$slotKey] = $previousCooldown;
+					} else {
+						unset($_SESSION["otp_email_cooldown"][$slotKey]);
+					}
+				}
+				return $this->lang('Failed to send verification code.');
+			}
+			if (!isset($_SESSION["otp_email"]) || !is_array($_SESSION["otp_email"])) {
+				$_SESSION["otp_email"] = array();
+			}
+			if (!isset($_SESSION["otp_email_cooldown"]) || !is_array($_SESSION["otp_email_cooldown"])) {
+				$_SESSION["otp_email_cooldown"] = array();
+			}
+			$_SESSION["otp_email_cooldown"][$slotKey] = $now;
+			$_SESSION["otp_email"][$slotKey] = array(
+				'hash' => $hash,
+				'nonce' => $nonce,
+				'digits' => $digits,
+				'expires' => $now + $emailCfg['ttl'],
+				'sent_at' => $now,
+				'attempts' => 0,
+				'max_attempts' => $emailCfg['max_attempts'],
+				'masked_to' => $maskedDisplay,
+			);
+		} finally {
 			Adminer\stop_session();
-			return $this->lang('Failed to send verification code.');
 		}
-		if (!isset($_SESSION["otp_email"]) || !is_array($_SESSION["otp_email"])) {
-			$_SESSION["otp_email"] = array();
-		}
-		if (!isset($_SESSION["otp_email_cooldown"]) || !is_array($_SESSION["otp_email_cooldown"])) {
-			$_SESSION["otp_email_cooldown"] = array();
-		}
-		$_SESSION["otp_email_cooldown"][$slotKey] = $now;
-		$_SESSION["otp_email"][$slotKey] = array(
-			'hash' => $hash,
-			'nonce' => $nonce,
-			'digits' => $digits,
-			'expires' => $now + $emailCfg['ttl'],
-			'sent_at' => $now,
-			'attempts' => 0,
-			'max_attempts' => $emailCfg['max_attempts'],
-			'masked_to' => $maskedDisplay,
-		);
-		Adminer\stop_session();
 		return $this->lang('Verification code sent to %s.', Adminer\h($maskedDisplay));
 	}
 
@@ -570,70 +688,67 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @return string 'valid'|'invalid'|'expired'|'exhausted'|'none'
 	*/
 	private function verifyEmailOtp($slotKey, $otp, $consume = true, $now = null) {
-		if (!isset($_SESSION["otp_email"][$slotKey]) || !is_array($_SESSION["otp_email"][$slotKey])) {
-			return 'none';
-		}
-		$challenge = $_SESSION["otp_email"][$slotKey];
-		if (!isset($challenge['hash'], $challenge['nonce'], $challenge['expires'], $challenge['digits'])) {
-			if ($consume) {
-				Adminer\restart_session();
-				unset($_SESSION["otp_email"][$slotKey]);
-				Adminer\stop_session();
-			}
-			return 'none';
-		}
-
-		$now = ($now !== null ? (int) $now : $this->now());
-		if ($now > (int) $challenge['expires']) {
-			if ($consume) {
-				Adminer\restart_session();
-				unset($_SESSION["otp_email"][$slotKey]);
-				Adminer\stop_session();
-			}
-			return 'expired';
-		}
-
-		$attempts = (isset($challenge['attempts']) ? (int) $challenge['attempts'] : 0);
-		$maxAttempts = (isset($challenge['max_attempts']) ? max(1, (int) $challenge['max_attempts']) : 5);
-		if ($attempts >= $maxAttempts) {
-			if ($consume) {
-				Adminer\restart_session();
-				unset($_SESSION["otp_email"][$slotKey]);
-				Adminer\stop_session();
-			}
-			return 'exhausted';
-		}
-
-		$cleanOtp = preg_replace('/\s+/', '', trim((string) $otp));
-		$challengeDigits = self::clampInt($challenge['digits'], 6, 9);
-
 		if ($consume) {
 			Adminer\restart_session();
-			$attempts++;
-			$_SESSION["otp_email"][$slotKey]['attempts'] = $attempts;
 		}
-
-		$formatValid = (bool) preg_match('/^\d{' . $challengeDigits . '}$/', $cleanOtp);
-		$candidateHash = hash_hmac('sha256', $cleanOtp, (string) $challenge['nonce']);
-		$matched = $formatValid && hash_equals((string) $challenge['hash'], $candidateHash);
-
-		if ($matched) {
-			if ($consume) {
-				unset($_SESSION["otp_email"][$slotKey]);
-				Adminer\stop_session();
+		try {
+			if (!isset($_SESSION["otp_email"][$slotKey]) || !is_array($_SESSION["otp_email"][$slotKey])) {
+				return 'none';
 			}
-			return 'valid';
-		}
+			$challenge = $_SESSION["otp_email"][$slotKey];
+			if (!isset($challenge['hash'], $challenge['nonce'], $challenge['expires'], $challenge['digits'])) {
+				if ($consume) {
+					unset($_SESSION["otp_email"][$slotKey]);
+				}
+				return 'none';
+			}
 
-		if ($consume) {
+			$now = ($now !== null ? (int) $now : $this->now());
+			if ($now > (int) $challenge['expires']) {
+				if ($consume) {
+					unset($_SESSION["otp_email"][$slotKey]);
+				}
+				return 'expired';
+			}
+
+			$attempts = (isset($challenge['attempts']) ? (int) $challenge['attempts'] : 0);
+			$maxAttempts = (isset($challenge['max_attempts']) ? max(1, (int) $challenge['max_attempts']) : 5);
 			if ($attempts >= $maxAttempts) {
-				unset($_SESSION["otp_email"][$slotKey]);
-				Adminer\stop_session();
+				if ($consume) {
+					unset($_SESSION["otp_email"][$slotKey]);
+				}
 				return 'exhausted';
 			}
-			Adminer\stop_session();
+
+			$cleanOtp = preg_replace('/\s+/', '', trim((string) $otp));
+			$challengeDigits = self::clampInt($challenge['digits'], 6, 9);
+
+			if ($consume) {
+				$attempts++;
+				$_SESSION["otp_email"][$slotKey]['attempts'] = $attempts;
+			}
+
+			$formatValid = (bool) preg_match('/^\d{' . $challengeDigits . '}$/', $cleanOtp);
+			$candidateHash = hash_hmac('sha256', $cleanOtp, (string) $challenge['nonce']);
+			$matched = $formatValid && hash_equals((string) $challenge['hash'], $candidateHash);
+
+			if ($matched) {
+				if ($consume) {
+					unset($_SESSION["otp_email"][$slotKey]);
+				}
+				return 'valid';
+			}
+
+			if ($consume && $attempts >= $maxAttempts) {
+				unset($_SESSION["otp_email"][$slotKey]);
+				return 'exhausted';
+			}
+			return 'invalid';
+		} finally {
+			if ($consume) {
+				Adminer\stop_session();
+			}
 		}
-		return 'invalid';
 	}
 
 	/** Send an Email OTP via configured mail_sender callable or hardened PHP mail()
@@ -669,15 +784,15 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		}
 
 		$encodedSubject = (preg_match('/[^\x20-\x7E]/', $cleanSubject) ? '=?UTF-8?B?' . base64_encode($cleanSubject) . '?=' : $cleanSubject);
-		$headerLines = array();
+		$cleanHeaders = array();
 		foreach ($headers as $k => $v) {
-			$headerLines[] = $k . ': ' . $this->sanitizeHeaderValue($v);
+			$cleanHeaders[$k] = $this->sanitizeHeaderValue($v);
 		}
 		$additionalParams = '';
-		if ($cleanFrom !== '' && preg_match('/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/', $cleanFrom)) {
+		if ($cleanFrom !== '' && preg_match('/^[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/', $cleanFrom)) {
 			$additionalParams = '-f' . $cleanFrom;
 		}
-		return (bool) @mail($cleanTo, $encodedSubject, (string) $body, implode("\r\n", $headerLines), $additionalParams);
+		return (bool) @mail($cleanTo, $encodedSubject, (string) $body, $cleanHeaders, $additionalParams);
 	}
 
 	/** Find the first matching non-replayed TOTP time slot across all configured TOTP authenticators
@@ -687,7 +802,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param string $otp
 	* @param int|null $now
 	* @param list<array<string, mixed>>|null $totpAuths
-	* @return int|null
+	* @return array{slot: int, key: string}|null
 	*/
 	private function matchTotpSlot($driver, $server, $username, $otp, $now = null, $totpAuths = null) {
 		$otp = preg_replace('/\s+/', '', trim((string) $otp));
@@ -697,6 +812,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 		if ($totpAuths === null) {
 			$userConfig = $this->resolveUserConfig($driver, $server, $username);
+			if (!empty($userConfig['error'])) {
+				return null;
+			}
 			$totpAuths = $this->filterAuthenticatorsByType($userConfig['authenticators'], 'totp');
 		}
 		if (empty($totpAuths)) {
@@ -705,7 +823,6 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 		$timestamp = ($now !== null ? (int) $now : $this->now());
 		$slotKey = $this->sessionKey($driver, $server, $username);
-		$lastSlot = (isset($_SESSION["otp_last_slot"][$slotKey]) ? (int) $_SESSION["otp_last_slot"][$slotKey] : null);
 		$defaultDigits = $this->getEffectiveTotpDigits();
 		$defaultPeriod = $this->getEffectiveTotpPeriod();
 		$window = $this->getEffectiveTotpWindow();
@@ -716,40 +833,160 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$skews[] = $i;
 		}
 
-		foreach ($totpAuths as $auth) {
+		foreach ($totpAuths as $idx => $auth) {
 			$data = (isset($auth['data']) && is_array($auth['data']) ? $auth['data'] : array());
 			$rawSecret = (isset($data['secret']) && is_string($data['secret']) ? $data['secret'] : '');
 			$binarySecret = $this->decodeSecret($rawSecret);
 			if ($binarySecret === '') {
 				continue;
 			}
+			// Enforce minimum 80-bit (10-byte) secret length for v1 TOTP authenticators
+			if ($this->loadedIsV1 && strlen($binarySecret) < 10) {
+				continue;
+			}
+			$algorithm = 'sha1';
+			if (isset($data['algorithm'])) {
+				if (!is_string($data['algorithm'])) {
+					continue;
+				}
+				$algorithm = strtolower(trim($data['algorithm']));
+				if ($algorithm !== 'sha1' && $algorithm !== 'sha256' && $algorithm !== 'sha512') {
+					continue;
+				}
+			}
 			$authDigits = (isset($data['digits']) ? self::clampInt($data['digits'], 6, 8) : $defaultDigits);
 			if (strlen($otp) !== $authDigits) {
 				continue;
 			}
 			$authPeriod = (isset($data['period']) ? self::clampInt($data['period'], 1, 86400) : $defaultPeriod);
+			$authId = (isset($auth['id']) && is_string($auth['id']) && $auth['id'] !== '' ? 'id:' . $auth['id'] : 'idx:' . $idx . ':' . $authPeriod);
+			$replayKey = $slotKey . "\0" . $authId;
+			$lastSlot = (isset($_SESSION["otp_last_slot"][$replayKey]) ? (int) $_SESSION["otp_last_slot"][$replayKey] : null);
 			$timeSlot = (int) floor($timestamp / $authPeriod);
 			foreach ($skews as $skew) {
 				$candidateSlot = $timeSlot + $skew;
+				if ($candidateSlot < 0) {
+					continue;
+				}
 				if ($lastSlot !== null && $candidateSlot <= $lastSlot) {
 					continue;
 				}
-				$expected = $this->getOtp($candidateSlot, $binarySecret, $authDigits);
-				if (hash_equals($expected, $otp)) {
-					return $candidateSlot;
+				$expected = $this->getOtp($candidateSlot, $binarySecret, $authDigits, $algorithm);
+				if ($expected !== '' && hash_equals($expected, $otp)) {
+					return array('slot' => $candidateSlot, 'key' => $replayKey);
 				}
 			}
 		}
 		return null;
 	}
 
-	private function clearPendingOtpInput($slotKey, $clearVerified) {
-		Adminer\restart_session();
-		unset($_SESSION["otp"]);
-		if ($clearVerified && isset($_SESSION["otp_verified"]) && is_array($_SESSION["otp_verified"])) {
-			unset($_SESSION["otp_verified"][$slotKey]);
+	private function hasPendingOtpInput($slotKey, $typedKey) {
+		if (isset($_SESSION["otp_pending"]) && is_array($_SESSION["otp_pending"])) {
+			if (array_key_exists($slotKey, $_SESSION["otp_pending"]) || array_key_exists($typedKey, $_SESSION["otp_pending"])) {
+				return true;
+			}
 		}
-		Adminer\stop_session();
+		return isset($_SESSION["otp"]);
+	}
+
+	private function readPendingOtpInput($slotKey, $typedKey) {
+		if (isset($_SESSION["otp_pending"]) && is_array($_SESSION["otp_pending"])) {
+			if (isset($_SESSION["otp_pending"][$slotKey]) && is_string($_SESSION["otp_pending"][$slotKey])) {
+				return trim($_SESSION["otp_pending"][$slotKey]);
+			}
+			if (isset($_SESSION["otp_pending"][$typedKey]) && is_string($_SESSION["otp_pending"][$typedKey])) {
+				return trim($_SESSION["otp_pending"][$typedKey]);
+			}
+		}
+		return (isset($_SESSION["otp"]) && is_string($_SESSION["otp"]) ? trim($_SESSION["otp"]) : "");
+	}
+
+	private function unsetPendingOtpKeys($slotKey, $typedKey) {
+		unset($_SESSION["otp"]);
+		if (isset($_SESSION["otp_pending"]) && is_array($_SESSION["otp_pending"])) {
+			unset($_SESSION["otp_pending"][$slotKey], $_SESSION["otp_pending"][$typedKey]);
+			if (empty($_SESSION["otp_pending"])) {
+				unset($_SESSION["otp_pending"]);
+			}
+		}
+	}
+
+	private function clearPendingOtpInput($slotKey, $typedKey, $clearVerified) {
+		Adminer\restart_session();
+		try {
+			$this->unsetPendingOtpKeys($slotKey, $typedKey);
+			if ($clearVerified && isset($_SESSION["otp_verified"]) && is_array($_SESSION["otp_verified"])) {
+				unset($_SESSION["otp_verified"][$slotKey]);
+			}
+		} finally {
+			Adminer\stop_session();
+		}
+	}
+
+	/** Fingerprint of active authenticators so rotating/revoking MFA invalidates existing verified sessions
+	* @param list<array<string, mixed>> $activeAuths
+	* @return string
+	*/
+	private function authenticatorFingerprint($activeAuths) {
+		$encoded = json_encode($activeAuths);
+		return hash('sha256', ($encoded !== false ? $encoded : ''));
+	}
+
+	private function isSessionOtpVerified($slotKey, $authFingerprint) {
+		if (!isset($_SESSION["otp_verified"][$slotKey])) {
+			return false;
+		}
+		$entry = $_SESSION["otp_verified"][$slotKey];
+		if (!is_array($entry) || !isset($entry['fp']) || !is_string($entry['fp'])) {
+			return false;
+		}
+		if (!hash_equals($authFingerprint, $entry['fp'])) {
+			return false;
+		}
+		$ttl = $this->getEffectiveSessionTtl();
+		if ($ttl > 0) {
+			$verifiedAt = (isset($entry['at']) ? (int) $entry['at'] : 0);
+			if ($verifiedAt <= 0 || ($this->now() - $verifiedAt) > $ttl) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private function markSessionOtpVerified($slotKey, $typedKey, $authFingerprint) {
+		if (!isset($_SESSION["otp_verified"]) || !is_array($_SESSION["otp_verified"])) {
+			$_SESSION["otp_verified"] = array();
+		}
+		$_SESSION["otp_verified"][$slotKey] = array(
+			'at' => $this->now(),
+			'fp' => $authFingerprint,
+		);
+		if ($typedKey !== $slotKey) {
+			if (!isset($_SESSION["otp_verified_aliases"]) || !is_array($_SESSION["otp_verified_aliases"])) {
+				$_SESSION["otp_verified_aliases"] = array();
+			}
+			$_SESSION["otp_verified_aliases"][$typedKey] = $slotKey;
+		}
+		if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+			@session_regenerate_id(true);
+		}
+	}
+
+	private function getEffectiveSessionTtl() {
+		if (isset($this->options['session_ttl'])) {
+			return self::clampInt($this->options['session_ttl'], 0, 86400 * 30);
+		}
+		if ($this->loadedIsV1 && isset($this->loadedSettings['session_ttl'])) {
+			return self::clampInt($this->loadedSettings['session_ttl'], 0, 86400 * 30);
+		}
+		return 0;
+	}
+
+	private function postAuthString($key) {
+		if (isset($_POST["auth"]) && is_array($_POST["auth"]) && isset($_POST["auth"][$key]) && is_string($_POST["auth"][$key])) {
+			return $_POST["auth"][$key];
+		}
+		return '';
 	}
 
 	private function isLogoutRequestAuthorized() {
@@ -866,7 +1103,14 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		if ($email === '' || preg_match('/[\r\n\0]/', $email)) {
 			return '';
 		}
-		return (filter_var($email, FILTER_VALIDATE_EMAIL) !== false ? $email : '');
+		if (filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+			return '';
+		}
+		// Reject leading hyphens, quoted local-parts, spaces, commas, or shell-special characters
+		if (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/', $email)) {
+			return '';
+		}
+		return $email;
 	}
 
 	private function sanitizeHeaderValue($value) {
@@ -886,8 +1130,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 	/** The driver the login form asks for, before Adminer connects; login() must not trust it */
 	private function postedDriver() {
-		if (!empty($_POST["auth"]["driver"])) {
-			return (string) $_POST["auth"]["driver"];
+		$posted = $this->postAuthString("driver");
+		if ($posted !== '') {
+			return $posted;
 		}
 		if (defined('Adminer\\DRIVER')) {
 			return (string) constant('Adminer\\DRIVER');
@@ -900,8 +1145,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 				return $drv;
 			}
 		}
-		if (!empty($_POST["auth"]["server"])) {
-			$srv = strtolower(trim((string) $_POST["auth"]["server"]));
+		$postedServer = $this->postAuthString("server");
+		if ($postedServer !== '') {
+			$srv = strtolower(trim($postedServer));
 			if (strpos($srv, 'postgres') !== false || strpos($srv, 'pgsql') !== false || strpos($srv, ':5432') !== false) {
 				return 'pgsql';
 			}
@@ -914,8 +1160,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 	/** The server the login form asks for, before Adminer connects; login() must not trust it */
 	private function postedServer() {
-		if (isset($_POST["auth"]["server"])) {
-			return (string) $_POST["auth"]["server"];
+		if (isset($_POST["auth"]) && is_array($_POST["auth"]) && array_key_exists("server", $_POST["auth"])) {
+			return $this->postAuthString("server");
 		}
 		if (defined('Adminer\\SERVER')) {
 			return (string) constant('Adminer\\SERVER');
@@ -929,8 +1175,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	/** The user name whose MFA settings apply to the login that has just connected
 	* The server can log a client in under a name other than the typed one: MySQL and MariaDB strip
 	* enclosing single quotes ('alice' logs in alice) and end the name at a NUL byte, a proxy user
-	* gets another account, and PostgreSQL cuts names to 63 bytes. So the names the server reports
-	* decide, and the typed one too: the first that requires MFA, or else the logged-in account.
+	* gets another account, and PostgreSQL cuts names to 63 bytes or applies ALTER ROLE ... SET role.
+	* So the names the server reports decide, and the typed one too: the first that requires MFA,
+	* or else the logged-in account.
 	* @param string $driver
 	* @param string $server
 	* @param string $typed
@@ -942,8 +1189,9 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			return null;
 		}
 		$names[] = $typed;
-		foreach ($names as $name) {
-			if ($this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $name))) {
+		foreach (array_unique($names) as $name) {
+			$cfg = $this->resolveUserConfig($driver, $server, $name);
+			if (!empty($cfg['error']) || $this->userConfigRequiresMfa($cfg)) {
 				return $name;
 			}
 		}
@@ -958,8 +1206,16 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	private function databaseUsers($driver, $typed) {
 		$driver = $this->normalizeDriver($driver);
 		if ($driver === 'pgsql') {
-			$name = $this->queryName("SELECT session_user");
-			return ($name === null ? null : array($name));
+			$sessionUser = $this->queryName("SELECT session_user");
+			if ($sessionUser === null) {
+				return null;
+			}
+			$names = array($sessionUser);
+			$currentUser = $this->queryName("SELECT current_user");
+			if ($currentUser !== null && $currentUser !== $sessionUser) {
+				$names[] = $currentUser;
+			}
+			return $names;
 		}
 		if ($driver !== 'server') {
 			return array();
@@ -969,10 +1225,10 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		foreach (array("SELECT CURRENT_USER()", "SELECT USER()") as $query) {
 			$name = $this->queryName($query);
 			if ($name === null) {
-				// With an expired password the server only allows setting a new one. Let the user do that if
-				// the typed name can't be another spelling: no quotes or NUL byte, nor long enough to be cut.
-				// Only on MariaDB: a MySQL proxy user gets another account, which can't be read here.
-				$expired = ($this->lastErrorNumber() === 1820 && $this->isMariaDb());
+				// Both MySQL and MariaDB support proxy users, so fail closed on expired passwords (1820)
+				// unless the administrator explicitly opts in for non-proxied MariaDB deployments.
+				$allowMariaExpired = !empty($this->options['allow_mariadb_expired_password']);
+				$expired = ($allowMariaExpired && $this->lastErrorNumber() === 1820 && $this->isMariaDb());
 				return ($expired && preg_match('~^[\w.-]{1,32}$~D', $typed) ? array() : null);
 			}
 			$names[] = (string) preg_replace('~@[^@]*$~D', '', $name);
@@ -1029,9 +1285,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	private function isJsonFilePath($value) {
 		return is_string($value)
 			&& strlen($value) > 5
-			&& substr($value, -5) === '.json'
-			&& strpos($value, "\0") === false
-			&& (strpos($value, '/') !== false || strpos($value, '\\') !== false);
+			&& substr_compare($value, '.json', -5, 5, true) === 0
+			&& !preg_match('/[\x00-\x1f\x7f]/', $value);
 	}
 
 	/** Check whether $value is a sequential list of raw/Base32 secret strings (global multi-device mode) */
@@ -1061,6 +1316,60 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		return $d;
 	}
 
+	/** Normalize server host/port strings so equivalent forms (case, trailing FQDN dot, default port) match */
+	private function normalizeServer($server, $normDriver = '') {
+		$s = strtolower(trim((string) $server));
+		if ($s === '') {
+			return '';
+		}
+		$defaultPorts = array(
+			'pgsql' => '5432',
+			'server' => '3306',
+			'mssql' => '1433',
+			'oracle' => '1521',
+			'firebird' => '3050',
+			'mongo' => '27017',
+		);
+		$host = $s;
+		$port = '';
+		if ($s[0] === '[') {
+			$close = strpos($s, ']');
+			if ($close !== false) {
+				$host = substr($s, 0, $close + 1);
+				$rest = substr($s, $close + 1);
+				if (strlen($rest) > 1 && $rest[0] === ':') {
+					$port = substr($rest, 1);
+				}
+			}
+		} else {
+			$colon = strrpos($s, ':');
+			if ($colon !== false && substr_count($s, ':') === 1) {
+				$portPart = substr($s, $colon + 1);
+				if (ctype_digit($portPart)) {
+					$host = substr($s, 0, $colon);
+					$port = $portPart;
+				}
+			}
+		}
+		if ($host !== '' && $host[0] !== '[') {
+			$host = rtrim($host, '.');
+		}
+		if ($port !== '' && isset($defaultPorts[$normDriver]) && $port === $defaultPorts[$normDriver]) {
+			$port = '';
+		}
+		return ($port !== '' ? $host . ':' . $port : $host);
+	}
+
+	private function isCaseInsensitiveUsernameDriver($normDriver) {
+		if (isset($this->options['case_insensitive_usernames'])) {
+			return (bool) $this->options['case_insensitive_usernames'];
+		}
+		if ($this->loadedIsV1 && isset($this->loadedSettings['case_insensitive_usernames'])) {
+			return (bool) $this->loadedSettings['case_insensitive_usernames'];
+		}
+		return ($normDriver === 'mssql' || $normDriver === 'oracle' || $normDriver === 'firebird');
+	}
+
 	/** Load and cache configuration once per request; returns array (map), null (global secret/list or callable), or false (error) */
 	private function loadConfig() {
 		if ($this->configLoaded) {
@@ -1069,6 +1378,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		$this->configLoaded = true;
 		$this->loadedIsV1 = false;
 		$this->loadedSettings = array();
+		$this->normalizedScopes = null;
 
 		if (is_callable($this->secret) || $this->isSecretList($this->secret)) {
 			$this->loadedConfig = null;
@@ -1079,28 +1389,20 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		if (is_array($this->secret)) {
 			$decoded = $this->secret;
 		} elseif ($this->isJsonFilePath($this->secret)) {
-			if (!file_exists($this->secret)) {
-				$this->loadedConfig = array();
-				return array();
-			}
+			// Fail closed if the configured JSON file is missing, unreachable, empty, oversized, or corrupt
 			if (!is_file($this->secret) || !is_readable($this->secret)) {
 				$this->loadedConfig = false;
 				return false;
 			}
-			$size = @filesize($this->secret);
-			if ($size === false || $size > 10485760) {
-				$this->loadedConfig = false;
-				return false;
-			}
-			$raw = @file_get_contents($this->secret);
-			if ($raw === false) {
+			$raw = @file_get_contents($this->secret, false, null, 0, 10485761);
+			if ($raw === false || strlen($raw) > 10485760) {
 				$this->loadedConfig = false;
 				return false;
 			}
 			$rawTrimmed = trim($raw);
 			if ($rawTrimmed === '') {
-				$this->loadedConfig = array();
-				return array();
+				$this->loadedConfig = false;
+				return false;
 			}
 			$decoded = json_decode($rawTrimmed, true);
 			if (!is_array($decoded) || json_last_error() !== JSON_ERROR_NONE) {
@@ -1119,7 +1421,11 @@ class AdminerLoginMfa extends Adminer\Plugin {
 					return false;
 				}
 			}
-			if (isset($decoded['users']) && !is_array($decoded['users'])) {
+			if (array_key_exists('users', $decoded) && !is_array($decoded['users'])) {
+				$this->loadedConfig = false;
+				return false;
+			}
+			if (array_key_exists('settings', $decoded) && !is_array($decoded['settings'])) {
 				$this->loadedConfig = false;
 				return false;
 			}
@@ -1136,7 +1442,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		if (!is_array($map)) {
 			return false;
 		}
-		if (array_key_exists('version', $map) && (is_int($map['version']) || is_float($map['version']))) {
+		// Any top-level 'version' key triggers schema version validation (so e.g. "2" fails closed)
+		if (array_key_exists('version', $map)) {
 			return true;
 		}
 		if (isset($map['users']) && is_array($map['users']) && !$this->isSecretList($map['users'])) {
@@ -1159,15 +1466,94 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		return false;
 	}
 
+	/** Build a normalized index of driver@server, driver, wildcard, and flat user scopes */
+	private function getNormalizedScopes($scopes) {
+		if ($this->normalizedScopes !== null) {
+			return $this->normalizedScopes;
+		}
+		$scoped = array();
+		$drivers = array();
+		$wildcard = array();
+		$direct = array();
+
+		foreach ($scopes as $rawKey => $entry) {
+			if ($this->isDirectUserEntry($entry)) {
+				$direct[(string) $rawKey] = $entry;
+				continue;
+			}
+			if (!is_array($entry)) {
+				continue;
+			}
+			$keyStr = (string) $rawKey;
+			if ($keyStr === '*') {
+				foreach ($entry as $u => $uVal) {
+					$wildcard[(string) $u] = $uVal;
+				}
+				continue;
+			}
+			$atPos = strpos($keyStr, '@');
+			if ($atPos !== false) {
+				$dPart = $this->normalizeDriver(substr($keyStr, 0, $atPos));
+				$sPart = $this->normalizeServer(substr($keyStr, $atPos + 1), $dPart);
+				if ($dPart !== '' && $sPart !== '') {
+					$normKey = $dPart . '@' . $sPart;
+					if (!isset($scoped[$normKey])) {
+						$scoped[$normKey] = array();
+					}
+					foreach ($entry as $u => $uVal) {
+						$scoped[$normKey][(string) $u] = $uVal;
+					}
+				}
+			} else {
+				$dPart = $this->normalizeDriver($keyStr);
+				if ($dPart !== '') {
+					if (!isset($drivers[$dPart])) {
+						$drivers[$dPart] = array();
+					}
+					foreach ($entry as $u => $uVal) {
+						$drivers[$dPart][(string) $u] = $uVal;
+					}
+				}
+			}
+		}
+
+		$this->normalizedScopes = array(
+			'scoped' => $scoped,
+			'drivers' => $drivers,
+			'wildcard' => $wildcard,
+			'direct' => $direct,
+		);
+		return $this->normalizedScopes;
+	}
+
+	/** Look up a user inside a single scope map, optionally matching case-insensitively */
+	private function findUserInScope($scopeMap, $username, $caseInsensitive) {
+		if (array_key_exists($username, $scopeMap)) {
+			return array(true, $scopeMap[$username]);
+		}
+		if ($caseInsensitive) {
+			$lower = strtolower($username);
+			foreach ($scopeMap as $k => $v) {
+				if (strtolower((string) $k) === $lower) {
+					return array(true, $v);
+				}
+			}
+		}
+		return array(false, null);
+	}
+
 	/** Resolve normalized MFA user record for (driver, server, username)
 	* @param string $driver
 	* @param string $server
 	* @param string $username
-	* @return array{required: bool|null, authenticators: list<array<string, mixed>>}
+	* @return array{required: bool|null, authenticators: list<array<string, mixed>>, error?: bool}
 	*/
 	private function resolveUserConfig($driver, $server, $username) {
 		if (is_callable($this->secret)) {
 			$res = call_user_func($this->secret, (string) $driver, (string) $server, (string) $username);
+			if ($res === false) {
+				return array('required' => true, 'authenticators' => array(), 'error' => true);
+			}
 			return $this->normalizeUserRecord($res);
 		}
 
@@ -1177,45 +1563,45 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 		$map = $this->loadConfig();
 		if ($map === false) {
-			return array('required' => true, 'authenticators' => array());
+			return array('required' => true, 'authenticators' => array(), 'error' => true);
 		}
 		if ($map === null) {
 			return $this->normalizeUserRecord(is_string($this->secret) && $this->secret !== '' ? array($this->secret) : array());
 		}
 
 		$scopes = ($this->loadedIsV1 ? (isset($map['users']) && is_array($map['users']) ? $map['users'] : array()) : $map);
+		$indexed = $this->getNormalizedScopes($scopes);
 		$normDriver = $this->normalizeDriver($driver);
-		$driverAliases = array($normDriver, strtolower((string) $driver));
-		if ($normDriver === 'server') {
-			$driverAliases[] = 'mysql';
-		} elseif ($normDriver === 'pgsql') {
-			$driverAliases[] = 'psql';
-		}
-		$driverAliases = array_unique($driverAliases);
+		$normServer = $this->normalizeServer($server, $normDriver);
+		$ciUser = $this->isCaseInsensitiveUsernameDriver($normDriver);
 
-		$serverStr = (string) $server;
-		if ($serverStr !== '') {
-			foreach ($driverAliases as $dKey) {
-				$scopedKey = $dKey . '@' . $serverStr;
-				if ($dKey !== '' && isset($scopes[$scopedKey]) && is_array($scopes[$scopedKey]) && array_key_exists($username, $scopes[$scopedKey])) {
-					return $this->normalizeUserRecord($scopes[$scopedKey][$username]);
+		if ($normServer !== '') {
+			$scopedKey = $normDriver . '@' . $normServer;
+			if (isset($indexed['scoped'][$scopedKey])) {
+				list($found, $entry) = $this->findUserInScope($indexed['scoped'][$scopedKey], $username, $ciUser);
+				if ($found) {
+					return $this->normalizeUserRecord($entry);
 				}
 			}
 		}
 
-		foreach ($driverAliases as $dKey) {
-			if ($dKey !== '' && isset($scopes[$dKey]) && is_array($scopes[$dKey]) && array_key_exists($username, $scopes[$dKey])) {
-				return $this->normalizeUserRecord($scopes[$dKey][$username]);
+		if (isset($indexed['drivers'][$normDriver])) {
+			list($found, $entry) = $this->findUserInScope($indexed['drivers'][$normDriver], $username, $ciUser);
+			if ($found) {
+				return $this->normalizeUserRecord($entry);
 			}
 		}
 
-		if (isset($scopes['*']) && is_array($scopes['*']) && array_key_exists($username, $scopes['*'])) {
-			return $this->normalizeUserRecord($scopes['*'][$username]);
+		if (!empty($indexed['wildcard'])) {
+			list($found, $entry) = $this->findUserInScope($indexed['wildcard'], $username, $ciUser);
+			if ($found) {
+				return $this->normalizeUserRecord($entry);
+			}
 		}
 
-		if (array_key_exists($username, $scopes)) {
-			$entry = $scopes[$username];
-			if ($this->isDirectUserEntry($entry)) {
+		if (!empty($indexed['direct'])) {
+			list($found, $entry) = $this->findUserInScope($indexed['direct'], $username, $ciUser);
+			if ($found) {
 				return $this->normalizeUserRecord($entry);
 			}
 		}

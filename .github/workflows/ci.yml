@@ -33,4 +33,4 @@ jobs:
           php -l tests/unit/login_mfa.php
 
       - name: Run unit tests
-        run: php tests/unit/login_mfa.php
+        run: php -d error_reporting=E_ALL -d display_errors=1 tests/unit/login_mfa.php
