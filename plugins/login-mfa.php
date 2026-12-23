@@ -75,8 +75,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		if (!empty($_POST["auth"])) {
 			$otp = (isset($_POST["auth"]["otp"]) ? trim((string) $_POST["auth"]["otp"]) : "");
 			$_SESSION["otp"] = $otp;
-			$driver = $this->resolveDriver();
-			$server = $this->resolveServer();
+			$driver = $this->postedDriver();
+			$server = $this->postedServer();
 			$username = (isset($_POST["auth"]["username"]) ? (string) $_POST["auth"]["username"] : "");
 			// The account MySQL or MariaDB will log in can differ from the typed name; see mfaUsername()
 			$serverName = $this->serverSideUsername($driver, $username);
@@ -193,12 +193,14 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		#[\SensitiveParameter]
 		$password
 	) {
-		$driver = $this->resolveDriver();
-		$server = $this->resolveServer();
+		// Adminer's constants name the connection it has opened. $_POST["auth"] does not: with a wrong CSRF
+		// token Adminer ignores it, but still connects with the password in the session and calls login().
+		$driver = (defined('Adminer\\DRIVER') ? (string) constant('Adminer\\DRIVER') : '');
+		$server = (defined('Adminer\\SERVER') ? (string) constant('Adminer\\SERVER') : '');
 		$typed = (string) $login;
 
 		$config = $this->loadConfig();
-		if ($config === false) {
+		if ($config === false || $driver === '') {
 			$this->clearPendingOtpInput($this->sessionKey($driver, $server, $typed), false);
 			return $this->lang('2FA configuration error.');
 		}
@@ -882,7 +884,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		return time();
 	}
 
-	private function resolveDriver() {
+	/** The driver the login form asks for, before Adminer connects; login() must not trust it */
+	private function postedDriver() {
 		if (!empty($_POST["auth"]["driver"])) {
 			return (string) $_POST["auth"]["driver"];
 		}
@@ -909,7 +912,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		return '';
 	}
 
-	private function resolveServer() {
+	/** The server the login form asks for, before Adminer connects; login() must not trust it */
+	private function postedServer() {
 		if (isset($_POST["auth"]["server"])) {
 			return (string) $_POST["auth"]["server"];
 		}
@@ -923,55 +927,82 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	}
 
 	/** The user name whose MFA settings apply to the login that has just connected
-	* MySQL and MariaDB log a client in under a name other than the typed one when it is
-	* enclosed in single quotes ('alice' logs in alice), contains a NUL byte (alice\0x logs in
-	* alice) or is longer than the server allows. So for them the account the server logged in,
-	* CURRENT_USER(), decides; the typed name still does if it is the one that requires MFA,
-	* e.g. for a proxy user. Other drivers log in the typed name.
+	* The server can log a client in under a name other than the typed one: MySQL and MariaDB strip
+	* enclosing single quotes ('alice' logs in alice) and end the name at a NUL byte, a proxy user
+	* gets another account, and PostgreSQL cuts names to 63 bytes. So the names the server reports
+	* decide, and the typed one too: the first that requires MFA, or else the logged-in account.
 	* @param string $driver
 	* @param string $server
 	* @param string $typed
 	* @return string|null null if the logged-in account can't be read
 	*/
 	private function mfaUsername($driver, $server, $typed) {
-		if ($this->normalizeDriver($driver) !== 'server') {
-			return $typed;
-		}
-		$account = $this->currentDatabaseUser();
-		if ($account === null) {
+		$names = $this->databaseUsers($driver, $typed);
+		if ($names === null) {
 			return null;
 		}
-		if ($account !== $typed
-			&& !$this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $account))
-			&& $this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $typed))
-		) {
-			return $typed;
+		$names[] = $typed;
+		foreach ($names as $name) {
+			if ($this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $name))) {
+				return $name;
+			}
 		}
-		return $account;
+		return $names[0];
 	}
 
-	/** The user part of CURRENT_USER() on the connection Adminer has just opened
-	* @return string|null
+	/** The names the server knows the connection Adminer has just opened by, the logged-in account first
+	* @param string $driver
+	* @param string $typed
+	* @return list<string>|null null if they can't be read
 	*/
-	private function currentDatabaseUser() {
-		if (!function_exists('Adminer\\get_val')) {
-			return null;
+	private function databaseUsers($driver, $typed) {
+		$driver = $this->normalizeDriver($driver);
+		if ($driver === 'pgsql') {
+			$name = $this->queryName("SELECT session_user");
+			return ($name === null ? null : array($name));
 		}
-		$current = Adminer\get_val("SELECT CURRENT_USER()");
-		if (!is_string($current) || $current === '') {
-			return null;
+		if ($driver !== 'server') {
+			return array();
 		}
-		return (string) preg_replace('~@[^@]*$~', '', $current);
+		$names = array();
+		// USER() is the name the client logged in with, which differs from the account for a proxy user
+		foreach (array("SELECT CURRENT_USER()", "SELECT USER()") as $query) {
+			$name = $this->queryName($query);
+			if ($name === null) {
+				// With an expired password the server only allows setting a new one. Let the user do that if
+				// the typed name can't be another spelling: no quotes or NUL byte, nor long enough to be cut.
+				$expired = ($this->lastErrorNumber() === 1820);
+				return ($expired && preg_match('~^[\w.-]{1,32}$~D', $typed) ? array() : null);
+			}
+			$names[] = (string) preg_replace('~@[^@]*$~D', '', $name);
+		}
+		return $names;
 	}
 
-	/** The name MySQL and MariaDB will log in for a typed one, before connecting
+	/** @return string|null */
+	private function queryName($query) {
+		$name = (function_exists('Adminer\\get_val') ? Adminer\get_val($query) : null);
+		return (is_string($name) && $name !== '' ? $name : null);
+	}
+
+	/** Error number of the last query, 0 if unknown */
+	private function lastErrorNumber() {
+		$connection = (function_exists('Adminer\\connection') ? Adminer\connection() : null);
+		return (is_object($connection) && isset($connection->errno) ? (int) $connection->errno : 0);
+	}
+
+	/** The name the server will log in for a typed one, before connecting
 	* Used where there is no connection yet (the login form's POST); login() asks the server.
-	* The server ends the name at a NUL byte and strips one pair of enclosing single quotes.
+	* MySQL and MariaDB end the name at a NUL byte and strip one pair of enclosing single quotes;
+	* PostgreSQL cuts it to 63 bytes.
 	* @param string $driver
 	* @param string $username
 	* @return string
 	*/
 	private function serverSideUsername($driver, $username) {
+		if ($this->normalizeDriver($driver) === 'pgsql') {
+			return substr($username, 0, 63);
+		}
 		if ($this->normalizeDriver($driver) !== 'server') {
 			return $username;
 		}

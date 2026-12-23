@@ -2,10 +2,12 @@
 <?php
 // Test AdminerLoginMfa (legacy v0 formats, extensible v1 django-allauth schema, TOTP, Email OTP, security checks).
 // Prints found errors, prints nothing and exits with 0 if everything is OK.
+// login() takes the driver and server from Adminer's constants, so the MySQL tests (section 11)
+// run in a second process, which this one starts with the argument "server".
 
 namespace Adminer {
-	define('Adminer\\DRIVER', 'pgsql');
-	define('Adminer\\SERVER', 'PostgreSQL');
+	define('Adminer\\DRIVER', (isset($argv[1]) ? $argv[1] : 'pgsql'));
+	define('Adminer\\SERVER', (DRIVER === 'server' ? 'MySQL' : 'PostgreSQL'));
 
 	class Plugin {
 		protected $translations = array();
@@ -28,15 +30,34 @@ namespace Adminer {
 	function stop_session() {
 	}
 
-	// The query login() sends on the open connection; tests set the account it returns
+	// The queries login() sends on the open connection; tests set the names the server returns.
+	// By default PostgreSQL logs in the typed name, and USER() is the same as CURRENT_USER().
 	function get_val($query, $field = 0, $conn = null) {
 		$GLOBALS['adminer_mfa_queries'][] = $query;
+		if ($query === "SELECT session_user") {
+			return (array_key_exists('adminer_mfa_session_user', $GLOBALS) ? $GLOBALS['adminer_mfa_session_user'] : $GLOBALS['adminer_mfa_typed']);
+		}
+		if ($query === "SELECT USER()" && isset($GLOBALS['adminer_mfa_client_user'])) {
+			return $GLOBALS['adminer_mfa_client_user'];
+		}
 		return (array_key_exists('adminer_mfa_current_user', $GLOBALS) ? $GLOBALS['adminer_mfa_current_user'] : false);
+	}
+
+	function connection() {
+		return (object) array('errno' => (isset($GLOBALS['adminer_mfa_errno']) ? $GLOBALS['adminer_mfa_errno'] : 0));
 	}
 }
 
 namespace {
 	require __DIR__ . "/../../plugins/login-mfa.php";
+
+	// Remembers the name typed at login for the get_val() stub
+	class TestLoginMfa extends AdminerLoginMfa {
+		function login($login, #[\SensitiveParameter] $password) {
+			$GLOBALS['adminer_mfa_typed'] = $login;
+			return parent::login($login, $password);
+		}
+	}
 
 	$errors = 0;
 
@@ -56,19 +77,19 @@ namespace {
 	$rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
 	check_otp(AdminerLoginMfa::base32Decode($rfcSecret) === '12345678901234567890', 'Base32 decode matches RFC vector');
 
-	$legacy = new AdminerLoginMfa('12345678901234567890');
+	$legacy = new TestLoginMfa('12345678901234567890');
 	check_otp($legacy->getOtp(1) === '287082', 'RFC 6238 T=59 6-digit code matches 287082');
 	check_otp($legacy->otpValid('pgsql', '', 'anyone', '287082', false, 59), 'Legacy single secret accepts valid OTP');
 	check_otp(!$legacy->otpValid('pgsql', '', 'anyone', '000000', false, 59), 'Legacy single secret rejects wrong OTP');
 
 	// Legacy base64_decode() binary secret, lowercase raw secret, 0-arg otpValid(), and flat user=>secret map
-	$legacyBin = new AdminerLoginMfa(base64_decode('MTIzNDU2Nzg5MDEyMzQ1Njc4OTA='));
+	$legacyBin = new TestLoginMfa(base64_decode('MTIzNDU2Nzg5MDEyMzQ1Njc4OTA='));
 	check_otp($legacyBin->getOtp(1) === '287082', 'Legacy base64_decode() secret matches RFC vector');
-	$legacyLower = new AdminerLoginMfa('abcdefghijklmnop');
+	$legacyLower = new TestLoginMfa('abcdefghijklmnop');
 	check_otp($legacyLower->decodeSecret('abcdefghijklmnop') === 'abcdefghijklmnop', 'Lowercase raw secret is not misdetected as Base32');
 	$_SESSION = array('otp' => $legacyBin->getOtp((int) floor(time() / 30)));
 	check_otp($legacyBin->otpValid(), 'Legacy 0-argument otpValid() validates $_SESSION[otp]');
-	$flatSingle = new AdminerLoginMfa(array('alice_db' => $rfcSecret));
+	$flatSingle = new TestLoginMfa(array('alice_db' => $rfcSecret));
 	check_otp($flatSingle->otpValid('pgsql', '', 'alice_db', '287082', false, 59), 'Flat per-user single-secret map validates');
 	$_SESSION = array();
 
@@ -87,7 +108,7 @@ namespace {
 	// 2. Global multi-device list (single-tenant setup with phone + backup device)
 	$phoneRaw = '12345678901234567890';
 	$backupSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
-	$multiDevice = new AdminerLoginMfa(array($phoneRaw, 'base32:' . $backupSecret));
+	$multiDevice = new TestLoginMfa(array($phoneRaw, 'base32:' . $backupSecret));
 	$now = 1700000000;
 	$slot = (int) floor($now / 30);
 	$phoneCode = $multiDevice->getOtp($slot, $phoneRaw);
@@ -111,14 +132,121 @@ namespace {
 		),
 	)));
 
-	$plugin = new AdminerLoginMfa($tmp);
+	$plugin = new TestLoginMfa($tmp);
 	check_otp(!$plugin->userRequiresOtp('pgsql', '', 'charlie_db'), 'Opt-out user does not require OTP');
 	check_otp($plugin->userRequiresOtp('pgsql', '', 'alice_db'), '2FA user requires OTP on pgsql');
 	check_otp(!$plugin->userRequiresOtp('server', '', 'alice_db'), 'alice_db is not 2FA on mysql/server');
 	check_otp($plugin->userRequiresOtp('server', '', 'bob_db'), 'bob_db requires OTP on mysql/server');
 
+	if (Adminer\DRIVER === 'server') {
+		// 11. MySQL and MariaDB log in a name other than the typed one: 'bob_db' and bob_db\0x log in
+		// bob_db. MFA must follow the account the server logged in (CURRENT_USER()).
+		$mysqlPost = function ($username, $otp = '', $permanent = false) {
+			$_POST = array('auth' => array('driver' => 'server', 'server' => 'MySQL', 'username' => $username, 'otp' => $otp));
+			if ($permanent) {
+				$_POST['auth']['permanent'] = '1';
+			}
+		};
+		foreach (array("'bob_db'", "bob_db\0x") as $spelling) {
+			$label = addcslashes($spelling, "\0");
+			$_SESSION = array();
+			$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
+			$mysqlPost($spelling, '', true);
+			$pSpelled = new TestLoginMfa($tmp);
+			check_otp(!isset($_POST['auth']['permanent']), "MySQL user name $label of a 2FA user drops the permanent login");
+			check_otp($pSpelled->login($spelling, 'pass') === 'One-Time Password required.', "MySQL user name $label of a 2FA user asks for the OTP");
+			$mysqlPost($spelling, '000000');
+			$pSpelledWrong = new TestLoginMfa($tmp);
+			check_otp($pSpelledWrong->login($spelling, 'pass') === 'Invalid OTP.', "MySQL user name $label with a wrong OTP is refused");
+		}
+
+		// The typed spelling with bob_db's code logs in, verified as bob_db
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'bob_db@localhost';
+		$bobCode = $plugin->getOtp((int) floor(time() / 30), AdminerLoginMfa::base32Decode($backupSecret));
+		$mysqlPost("'bob_db'", $bobCode);
+		$pSpelledOk = new TestLoginMfa($tmp);
+		check_otp($pSpelledOk->login("'bob_db'", 'pass') === null, "MySQL user name 'bob_db' with bob_db's OTP logs in");
+		check_otp(!empty($_SESSION['otp_verified']["server\0MySQL\0bob_db"]), 'The verified session is the account the server logged in');
+
+		// A user without MFA still logs in under any spelling, and the plain name is unchanged
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'charlie_db@%';
+		$mysqlPost("'charlie_db'");
+		$pOptOut = new TestLoginMfa($tmp);
+		check_otp($pOptOut->login("'charlie_db'", 'pass') === null, 'MySQL user without MFA logs in under a quoted name');
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
+		$mysqlPost('bob_db');
+		$pPlain = new TestLoginMfa($tmp);
+		check_otp($pPlain->login('bob_db', 'pass') === 'One-Time Password required.', 'Plain MySQL 2FA user name still asks for the OTP');
+
+		// A typed name that requires MFA still does if the server logs in another account (proxy user)
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'proxied_db@%';
+		$mysqlPost('bob_db');
+		$pProxy = new TestLoginMfa($tmp);
+		check_otp($pProxy->login('bob_db', 'pass') === 'One-Time Password required.', 'Typed 2FA user logged in as a proxied account still asks for the OTP');
+
+		// If the logged-in account can't be read, the login fails closed
+		$_SESSION = array();
+		unset($GLOBALS['adminer_mfa_current_user']);
+		$mysqlPost('charlie_db');
+		$pUnknown = new TestLoginMfa($tmp);
+		check_otp($pUnknown->login('charlie_db', 'pass') === '2FA configuration error.', 'Unreadable CURRENT_USER() fails closed');
+
+		// The reporter's v1 configuration: per-user required, require_all off
+		$v1Quoted = tempnam(sys_get_temp_dir(), 'adminer_mfa_quoted_') . '.json';
+		file_put_contents($v1Quoted, json_encode(array(
+			'version' => 1,
+			'settings' => array('require_all' => false),
+			'users' => array('mysql' => array('alice' => array(
+				'required' => true,
+				'authenticators' => array(array('type' => 'totp', 'id' => 'panel', 'active' => true, 'data' => array('secret' => 'base32:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'))),
+			))),
+		)));
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'alice@%';
+		$mysqlPost("'alice'");
+		$pV1Quoted = new TestLoginMfa($v1Quoted);
+		check_otp($pV1Quoted->login("'alice'", 'pass') === 'One-Time Password required.', "v1 required user typed as 'alice' asks for the OTP");
+		@unlink($v1Quoted);
+
+		// A proxy user typed in another spelling: only USER() still names the one that requires MFA
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'proxied_db@%';
+		$GLOBALS['adminer_mfa_client_user'] = 'bob_db@localhost';
+		$mysqlPost("'bob_db'");
+		$pProxyQuoted = new TestLoginMfa($tmp);
+		check_otp($pProxyQuoted->login("'bob_db'", 'pass') === 'One-Time Password required.', "Proxy 2FA user typed as 'bob_db' asks for the OTP");
+		unset($GLOBALS['adminer_mfa_client_user']);
+
+		// An expired password (error 1820) hides the account; the user may log in to set a new one
+		unset($GLOBALS['adminer_mfa_current_user']);
+		$GLOBALS['adminer_mfa_errno'] = 1820;
+		foreach (array('charlie_db' => null, 'bob_db' => 'One-Time Password required.', "'bob_db'" => '2FA configuration error.', "bob_db\0x" => '2FA configuration error.', str_repeat('b', 33) => '2FA configuration error.') as $name => $expected) {
+			$_SESSION = array();
+			$mysqlPost($name);
+			$pExpired = new TestLoginMfa($tmp);
+			check_otp($pExpired->login($name, 'pass') === $expected, 'MySQL user ' . addcslashes($name, "\0") . ' with an expired password gets ' . json_encode($expected));
+		}
+		unset($GLOBALS['adminer_mfa_errno']);
+
+		// $_POST["auth"] with a wrong CSRF token must not choose whose MFA settings apply
+		foreach (array(array('server' => 'PostgreSQL', 'driver' => 'pgsql'), array('server' => 'nosuch', 'driver' => null), array('driver' => 'sqlite')) as $forged) {
+			$_SESSION = array();
+			$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
+			$_POST = array('token' => '0:0', 'auth' => $forged + array('username' => 'bob_db'));
+			$pForged = new TestLoginMfa($tmp);
+			check_otp($pForged->login('bob_db', 'pass') === 'One-Time Password required.', 'MySQL: forged auth ' . json_encode($forged) . ' still asks for the OTP');
+		}
+
+		@unlink($tmp);
+		exit($errors ? 1 : 0);
+	}
+
 	// 4. Dynamic callable resolver (legacy secret list + v1 authenticator objects)
-	$cbPlugin = new AdminerLoginMfa(function ($driver, $server, $username) use ($backupSecret) {
+	$cbPlugin = new TestLoginMfa(function ($driver, $server, $username) use ($backupSecret) {
 		return ($driver === 'pgsql' && $username === 'alice_db' ? array($backupSecret) : array());
 	});
 	check_otp($cbPlugin->userRequiresOtp('pgsql', 'PostgreSQL', 'alice_db'), 'Callable enables OTP for matching user');
@@ -126,7 +254,7 @@ namespace {
 	$_SESSION = array();
 	check_otp($cbPlugin->otpValid('pgsql', 'PostgreSQL', 'alice_db', $backupCode, true, $now), 'Callable validates device OTP');
 
-	$cbV1 = new AdminerLoginMfa(function ($driver, $server, $username) use ($rfcSecret) {
+	$cbV1 = new TestLoginMfa(function ($driver, $server, $username) use ($rfcSecret) {
 		if ($username === 'v1_user') {
 			return array(
 				'required' => true,
@@ -143,19 +271,19 @@ namespace {
 	$_SESSION = array();
 	$_GET = array('pgsql' => 'PostgreSQL', 'username' => 'alice_db');
 	$_POST = array('auth' => array('server' => 'PostgreSQL', 'username' => 'alice_db', 'otp' => '', 'permanent' => '1'));
-	new AdminerLoginMfa($tmp);
+	new TestLoginMfa($tmp);
 	check_otp(!isset($_POST['auth']['permanent']), 'Permanent login stripped when OTP is empty');
 	$_POST = array();
-	$pGetEmpty = new AdminerLoginMfa($tmp);
+	$pGetEmpty = new TestLoginMfa($tmp);
 	check_otp($pGetEmpty->login('alice_db', 'pass') === 'One-Time Password required.', 'Redirected GET with empty OTP is rejected');
 	check_otp(!isset($_SESSION['otp']), 'Session OTP cleared even on empty OTP rejection');
 
 	// Wrong OTP rejected
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'alice_db', 'otp' => '000000', 'permanent' => '1'));
-	new AdminerLoginMfa($tmp);
+	new TestLoginMfa($tmp);
 	check_otp(!isset($_POST['auth']['permanent']), 'Permanent login stripped when OTP is wrong');
 	$_POST = array();
-	$pGetWrong = new AdminerLoginMfa($tmp);
+	$pGetWrong = new TestLoginMfa($tmp);
 	check_otp($pGetWrong->login('alice_db', 'pass') === 'Invalid OTP.', 'Redirected GET with wrong OTP returns Invalid OTP');
 	check_otp(empty($_SESSION['otp_verified']["pgsql\0PostgreSQL\0alice_db"]), 'Failed OTP does not mark session verified');
 
@@ -169,37 +297,37 @@ namespace {
 	$liveSlot = (int) floor(time() / 30);
 	$liveCode = $plugin->getOtp($liveSlot, AdminerLoginMfa::base32Decode($rfcSecret));
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'alice_db', 'otp' => $liveCode));
-	new AdminerLoginMfa($tmp);
+	new TestLoginMfa($tmp);
 	$_POST = array();
-	$pGetValid = new AdminerLoginMfa($tmp);
+	$pGetValid = new TestLoginMfa($tmp);
 	check_otp($pGetValid->login('alice_db', 'pass') === null, 'Valid OTP on redirected GET allows login');
 	check_otp(!isset($_SESSION['otp']), 'Session OTP cleared after verification');
 	check_otp(!empty($_SESSION['otp_verified']["pgsql\0PostgreSQL\0alice_db"]), 'Session marked OTP-verified for driver+server+user');
 
-	$pNextClick = new AdminerLoginMfa($tmp);
+	$pNextClick = new TestLoginMfa($tmp);
 	check_otp($pNextClick->login('alice_db', 'pass') === null, 'Subsequent GET in verified session succeeds');
 
 	// Logout clears otp_verified, otp_email, and otp_email_cooldown
 	$_SESSION['otp_email'] = array('x' => array('hash' => 'y'));
 	$_SESSION['otp_email_cooldown'] = array('x' => 123);
 	$_POST = array('logout' => '1');
-	new AdminerLoginMfa($tmp);
+	new TestLoginMfa($tmp);
 	$_POST = array();
 	check_otp(!isset($_SESSION['otp_email']) && !isset($_SESSION['otp_email_cooldown']), 'Logout clears Email OTP session state');
-	$pAfterLogout = new AdminerLoginMfa($tmp);
+	$pAfterLogout = new TestLoginMfa($tmp);
 	check_otp($pAfterLogout->login('alice_db', 'pass') === 'One-Time Password required.', 'Logout requires fresh OTP on next login');
 
 	// Fresh session without OTP (e.g. pre-2FA permanent cookie) is blocked
 	$_SESSION = array();
 	$_POST = array();
-	$pFresh = new AdminerLoginMfa($tmp);
+	$pFresh = new TestLoginMfa($tmp);
 	check_otp($pFresh->login('alice_db', 'pass') === 'One-Time Password required.', 'Fresh session without OTP is blocked');
 	check_otp($pFresh->login('charlie_db', 'pass') === null, 'Opt-out user still logs in without OTP');
 
 	// Cross-server isolation: verifying on server A must not verify server B for same driver & username
 	$_SESSION = array();
 	$_POST = array();
-	$multiServer = new AdminerLoginMfa(function ($driver, $server, $username) use ($backupSecret, $rfcSecret) {
+	$multiServer = new TestLoginMfa(function ($driver, $server, $username) use ($backupSecret, $rfcSecret) {
 		if ($server === 'server-a') {
 			return array($backupSecret);
 		}
@@ -219,12 +347,12 @@ namespace {
 	file_put_contents($corrupt, '{invalid-json');
 	$_SESSION = array();
 	$_POST = array();
-	$pCorrupt = new AdminerLoginMfa($corrupt);
+	$pCorrupt = new TestLoginMfa($corrupt);
 	check_otp($pCorrupt->login('alice_db', 'pass') === '2FA configuration error.', 'Corrupt JSON secrets file fails closed');
 
 	$futureVer = tempnam(sys_get_temp_dir(), 'adminer_otp_v99_') . '.json';
 	file_put_contents($futureVer, json_encode(array('version' => 99, 'users' => array())));
-	$pFutureVer = new AdminerLoginMfa($futureVer);
+	$pFutureVer = new TestLoginMfa($futureVer);
 	check_otp($pFutureVer->login('alice_db', 'pass') === '2FA configuration error.', 'Unsupported config version fails closed');
 
 	// 7. Extensible v1 (django-allauth-style) JSON schema: scopes, inactive authenticators, future types
@@ -294,7 +422,7 @@ namespace {
 
 	$_SESSION = array();
 	$_POST = array();
-	$pV1 = new AdminerLoginMfa($v1File);
+	$pV1 = new TestLoginMfa($v1File);
 	check_otp($pV1->userRequiresOtp('pgsql', 'PostgreSQL', 'scoped_user'), 'v1 driver@server scoped user requires MFA');
 	check_otp(!$pV1->otpValid('pgsql', 'PostgreSQL', 'scoped_user', $backupCode, false, $now), 'v1 inactive TOTP authenticator is rejected');
 	check_otp($pV1->otpValid('pgsql', 'PostgreSQL', 'scoped_user', $phoneCode, false, $now), 'v1 active TOTP authenticator succeeds alongside webauthn slot');
@@ -325,7 +453,7 @@ namespace {
 	// 8a. Header injection in recipient email fails closed and never invokes mail_sender
 	$_SESSION = array();
 	$_POST = array();
-	$pEmail = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pEmail = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pEmail->login('bad_email_user', 'pass') === '2FA configuration error.', 'CRLF-injected email address fails closed');
 	check_otp(count($sentEmails) === 0, 'CRLF-injected email never invokes mail_sender');
 
@@ -333,9 +461,9 @@ namespace {
 	$sendShouldSucceed = false;
 	$_SESSION = array();
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pFailSend = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pFailSend = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pFailSend->login('email_only', 'pass') === 'Failed to send verification code.', 'Mail delivery failure fails closed');
 	check_otp(empty($_SESSION['otp_email']), 'Failed email delivery stores no challenge in session');
 
@@ -344,10 +472,10 @@ namespace {
 	$sentEmails = array();
 	$_SESSION = array();
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '', 'permanent' => '1'));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp(!isset($_POST['auth']['permanent']), 'Permanent login stripped when Email OTP is empty');
 	$_POST = array();
-	$pEmailSend = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pEmailSend = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$sendMsg = $pEmailSend->login('email_only', 'pass');
 	check_otp($sendMsg === 'Verification code sent to al***@example.com.', 'Empty OTP sends verification code with masked recipient');
 	check_otp(count($sentEmails) === 1 && $sentEmails[0]['to'] === 'alice@example.com', 'Exactly one email sent to alice@example.com');
@@ -360,9 +488,9 @@ namespace {
 	// Immediate second empty submit blocked by resend_cooldown (60s)
 	$fakeTime += 20;
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pCooldown = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pCooldown = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$cooldownMsg = $pCooldown->login('email_only', 'pass');
 	check_otp(strpos($cooldownMsg, 'already sent to al***@example.com') !== false, 'Resend within cooldown is rate-limited');
 	check_otp(count($sentEmails) === 1, 'No duplicate email sent during cooldown');
@@ -370,67 +498,67 @@ namespace {
 	// 8d. Wrong attempts increment counter & exhaust challenge at max_attempts (3)
 	for ($attempt = 1; $attempt <= 2; $attempt++) {
 		$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '999999'));
-		new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+		new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 		$_POST = array();
-		$pBad = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+		$pBad = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 		check_otp($pBad->login('email_only', 'pass') === 'Invalid OTP.', "Wrong Email OTP attempt $attempt returns Invalid OTP");
 	}
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => '999999'));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pExhaust = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pExhaust = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp(strpos($pExhaust->login('email_only', 'pass'), 'Too many invalid verification attempts') !== false, '3rd wrong attempt exhausts Email OTP challenge');
 	check_otp(empty($_SESSION['otp_email']["pgsql\0PostgreSQL\0email_only"]), 'Exhausted Email OTP challenge is deleted from session');
 
 	// Exhausting challenge must NOT bypass resend_cooldown
 	$fakeTime += 10; // still 30s < 60s cooldown
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pCooldownAfterExhaust = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pCooldownAfterExhaust = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp(strpos($pCooldownAfterExhaust->login('email_only', 'pass'), 'Please wait before requesting a new verification code') !== false, 'Cooldown still enforced after challenge exhaustion');
 	check_otp(count($sentEmails) === 1, 'No email sent after exhaustion within cooldown');
 
 	// 8e. After cooldown elapses, new code is sent; expiry rejects it after TTL (300s)
 	$fakeTime += 40; // 70s > 60s cooldown
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pResend = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pResend = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pResend->login('email_only', 'pass') === 'Verification code sent to al***@example.com.', 'New Email OTP sent after cooldown');
 	check_otp(count($sentEmails) === 2, 'Second email sent after cooldown');
 	$code2 = preg_match('/\b(\d{6})\b/', $sentEmails[1]['body'], $m2) ? $m2[1] : '';
 
 	$fakeTime += 301; // > 300s TTL
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code2));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pExpired = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pExpired = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp(strpos($pExpired->login('email_only', 'pass'), 'Verification code expired') !== false, 'Expired Email OTP is rejected');
 
 	// 8f. Valid Email OTP logs in, deletes challenge (single-use), and allows subsequent GET clicks
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pSend3 = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pSend3 = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pSend3->login('email_only', 'pass') === 'Verification code sent to al***@example.com.', 'Third Email OTP sent after expiry');
 	$code3 = preg_match('/\b(\d{6})\b/', $sentEmails[2]['body'], $m3) ? $m3[1] : '';
 
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code3));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pVerify3 = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pVerify3 = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pVerify3->login('email_only', 'pass') === null, 'Valid Email OTP allows login');
 	check_otp(empty($_SESSION['otp_email']["pgsql\0PostgreSQL\0email_only"]), 'Email OTP challenge deleted on success (single-use)');
 	check_otp(!empty($_SESSION['otp_verified']["pgsql\0PostgreSQL\0email_only"]), 'Session marked verified after Email OTP');
 
 	// Replay of same Email OTP after logout fails
 	$_POST = array('logout' => '1');
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'email_only', 'otp' => $code3));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pReplay = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pReplay = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pReplay->login('email_only', 'pass') === 'Invalid OTP.', 'Used Email OTP cannot be replayed');
 
 	// 8g. Dual TOTP + Email user: submitting valid TOTP logs in directly WITHOUT sending an email
@@ -438,29 +566,29 @@ namespace {
 	$_SESSION = array();
 	$dualTotpCode = $pV1->getOtp((int) floor($fakeTime / 30), '12345678901234567890');
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'dual_user', 'otp' => $dualTotpCode));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pDualTotp = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pDualTotp = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pDualTotp->login('dual_user', 'pass') === null, 'Dual TOTP+Email user logs in with TOTP immediately');
 	check_otp(count($sentEmails) === 0, 'Dual user authenticating with TOTP triggers zero emails');
 
 	// Dual user submitting empty OTP receives email code instead
 	$_SESSION = array();
 	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'dual_user', 'otp' => ''));
-	new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	$_POST = array();
-	$pDualEmail = new AdminerLoginMfa($v1File, null, null, null, null, $emailOptions);
+	$pDualEmail = new TestLoginMfa($v1File, null, null, null, null, $emailOptions);
 	check_otp($pDualEmail->login('dual_user', 'pass') === 'Verification code sent to du***@example.com.', 'Dual user with empty OTP receives Email OTP');
 	check_otp(count($sentEmails) === 1, 'Dual user empty OTP sends one email');
 
 	// 9. Dynamic loginFormField digits range when email digits differ from TOTP digits
-	$p8Digits = new AdminerLoginMfa($v1File, null, 6, null, null, array('email_digits' => 8));
+	$p8Digits = new TestLoginMfa($v1File, null, 6, null, null, array('email_digits' => 8));
 	$html8 = $p8Digits->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(strpos($html8, "maxlength='8'") !== false && strpos($html8, "pattern='\\d{6,8}'") !== false, 'loginFormField adapts maxlength and pattern to TOTP+Email digit range');
 	check_otp(strpos($html8, 'otp-help') === false && strpos($html8, 'aria-describedby') === false, 'No otp-help markup rendered when otp_help is unset');
 
 	// 10. Optional otp_help text & safe link directly under OTP input
-	$pHelpStr = new AdminerLoginMfa($v1File, null, null, null, null, array('otp_help' => 'Use <b>app</b> code'));
+	$pHelpStr = new TestLoginMfa($v1File, null, null, null, null, array('otp_help' => 'Use <b>app</b> code'));
 	$htmlHelpStr = $pHelpStr->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(
 		strpos($htmlHelpStr, "aria-describedby='otp-help'") !== false
@@ -468,7 +596,7 @@ namespace {
 		'Plain string otp_help is HTML-escaped and linked via aria-describedby'
 	);
 
-	$pHelpArr = new AdminerLoginMfa($v1File, null, null, null, null, array(
+	$pHelpArr = new TestLoginMfa($v1File, null, null, null, null, array(
 		'otp_help' => array(
 			'text' => 'Manage OTP in the %s under "Database users".',
 			'link_text' => 'Control Panel',
@@ -481,7 +609,7 @@ namespace {
 		'Structured otp_help inserts safe link at %s placeholder'
 	);
 
-	$pHelpAppend = new AdminerLoginMfa($v1File, null, null, null, null, array(
+	$pHelpAppend = new TestLoginMfa($v1File, null, null, null, null, array(
 		'otp_help' => array(
 			'text' => 'Need a code?',
 			'link_text' => 'Open Panel',
@@ -495,7 +623,7 @@ namespace {
 		'Structured otp_help without %s appends link and honors target_blank=false'
 	);
 
-	$pHelpUnsafe = new AdminerLoginMfa($v1File, null, null, null, null, array(
+	$pHelpUnsafe = new TestLoginMfa($v1File, null, null, null, null, array(
 		'otp_help' => array(
 			'text' => 'Open %s for OTP.',
 			'link_text' => 'Panel',
@@ -510,7 +638,7 @@ namespace {
 	);
 
 	$helpCalls = 0;
-	$pHelpCallable = new AdminerLoginMfa($v1File, null, null, null, null, array(
+	$pHelpCallable = new TestLoginMfa($v1File, null, null, null, null, array(
 		'otp_help' => function () use (&$helpCalls) {
 			$helpCalls++;
 			return array(
@@ -532,90 +660,45 @@ namespace {
 		),
 		'users' => array(),
 	)));
-	$pJsonHelp = new AdminerLoginMfa($v1HelpFile);
+	$pJsonHelp = new TestLoginMfa($v1HelpFile);
 	$htmlJsonHelp = $pJsonHelp->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(strpos($htmlJsonHelp, '<small>phpinfo</small>') !== false, 'JSON settings.otp_help renders safely as text and never invokes PHP callables');
 	@unlink($v1HelpFile);
 
-	// 11. MySQL and MariaDB log in a name other than the typed one: 'bob_db' and bob_db\0x log in
-	// bob_db. MFA must follow the account the server logged in (CURRENT_USER()).
-	$mysqlPost = function ($username, $otp = '', $permanent = false) {
-		$_POST = array('auth' => array('driver' => 'server', 'server' => 'MySQL', 'username' => $username, 'otp' => $otp));
-		if ($permanent) {
-			$_POST['auth']['permanent'] = '1';
-		}
-	};
-	foreach (array("'bob_db'", "bob_db\0x") as $spelling) {
-		$label = addcslashes($spelling, "\0");
+	// 11. MySQL and MariaDB, in a process of their own
+	passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' server', $serverStatus);
+	check_otp($serverStatus === 0, 'The tests for MySQL and MariaDB pass');
+
+	// 12. PostgreSQL cuts names to 63 bytes: the account the server logged in, session_user, decides
+	$longName = str_repeat('p', 63);
+	$pLong = new TestLoginMfa(array('pgsql' => array($longName => array($rfcSecret))));
+	$_SESSION = array();
+	$_POST = array();
+	$GLOBALS['adminer_mfa_session_user'] = $longName;
+	check_otp($pLong->login($longName . 'zz', 'pass') === 'One-Time Password required.', 'PostgreSQL 2FA user name typed longer than 63 bytes asks for the OTP');
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => $longName . 'zz', 'otp' => '', 'permanent' => '1'));
+	new TestLoginMfa(array('pgsql' => array($longName => array($rfcSecret))));
+	check_otp(!isset($_POST['auth']['permanent']), 'PostgreSQL 2FA user name typed longer than 63 bytes drops the permanent login');
+	$GLOBALS['adminer_mfa_session_user'] = false;
+	$_POST = array();
+	check_otp($pLong->login('charlie_db', 'pass') === '2FA configuration error.', 'Unreadable session_user fails closed');
+	unset($GLOBALS['adminer_mfa_session_user']);
+
+	// 13. $_POST["auth"] with a wrong CSRF token must not choose whose MFA settings apply
+	foreach (array(array('server' => 'MySQL', 'driver' => 'server'), array('server' => 'nosuch', 'driver' => null), array('driver' => 'sqlite')) as $forged) {
 		$_SESSION = array();
-		$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
-		$mysqlPost($spelling, '', true);
-		$pSpelled = new AdminerLoginMfa($tmp);
-		check_otp(!isset($_POST['auth']['permanent']), "MySQL user name $label of a 2FA user drops the permanent login");
-		check_otp($pSpelled->login($spelling, 'pass') === 'One-Time Password required.', "MySQL user name $label of a 2FA user asks for the OTP");
-		$mysqlPost($spelling, '000000');
-		$pSpelledWrong = new AdminerLoginMfa($tmp);
-		check_otp($pSpelledWrong->login($spelling, 'pass') === 'Invalid OTP.', "MySQL user name $label with a wrong OTP is refused");
+		$GLOBALS['adminer_mfa_current_user'] = 'alice_db@%';
+		$_POST = array('token' => '0:0', 'auth' => $forged + array('username' => 'alice_db'));
+		$pForged = new TestLoginMfa($tmp);
+		check_otp($pForged->login('alice_db', 'pass') === 'One-Time Password required.', 'Forged auth ' . json_encode($forged) . ' still asks for the OTP');
 	}
-
-	// The typed spelling with bob_db's code logs in, verified as bob_db
 	$_SESSION = array();
-	$GLOBALS['adminer_mfa_current_user'] = 'bob_db@localhost';
-	$bobCode = $plugin->getOtp((int) floor(time() / 30), AdminerLoginMfa::base32Decode($backupSecret));
-	$mysqlPost("'bob_db'", $bobCode);
-	$pSpelledOk = new AdminerLoginMfa($tmp);
-	check_otp($pSpelledOk->login("'bob_db'", 'pass') === null, "MySQL user name 'bob_db' with bob_db's OTP logs in");
-	check_otp(!empty($_SESSION['otp_verified']["server\0MySQL\0bob_db"]), 'The verified session is the account the server logged in');
-
-	// A user without MFA still logs in under any spelling, and the plain name is unchanged
-	$_SESSION = array();
-	$GLOBALS['adminer_mfa_current_user'] = 'charlie_db@%';
-	$mysqlPost("'charlie_db'");
-	$pOptOut = new AdminerLoginMfa($tmp);
-	check_otp($pOptOut->login("'charlie_db'", 'pass') === null, 'MySQL user without MFA logs in under a quoted name');
-	$_SESSION = array();
-	$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
-	$mysqlPost('bob_db');
-	$pPlain = new AdminerLoginMfa($tmp);
-	check_otp($pPlain->login('bob_db', 'pass') === 'One-Time Password required.', 'Plain MySQL 2FA user name still asks for the OTP');
-
-	// A typed name that requires MFA still does if the server logs in another account (proxy user)
-	$_SESSION = array();
-	$GLOBALS['adminer_mfa_current_user'] = 'proxied_db@%';
-	$mysqlPost('bob_db');
-	$pProxy = new AdminerLoginMfa($tmp);
-	check_otp($pProxy->login('bob_db', 'pass') === 'One-Time Password required.', 'Typed 2FA user logged in as a proxied account still asks for the OTP');
-
-	// If the logged-in account can't be read, the login fails closed
-	$_SESSION = array();
-	unset($GLOBALS['adminer_mfa_current_user']);
-	$mysqlPost('charlie_db');
-	$pUnknown = new AdminerLoginMfa($tmp);
-	check_otp($pUnknown->login('charlie_db', 'pass') === '2FA configuration error.', 'Unreadable CURRENT_USER() fails closed');
-
-	// The reporter's v1 configuration: per-user required, require_all off
-	$v1Quoted = tempnam(sys_get_temp_dir(), 'adminer_mfa_quoted_') . '.json';
-	file_put_contents($v1Quoted, json_encode(array(
-		'version' => 1,
-		'settings' => array('require_all' => false),
-		'users' => array('mysql' => array('alice' => array(
-			'required' => true,
-			'authenticators' => array(array('type' => 'totp', 'id' => 'panel', 'active' => true, 'data' => array('secret' => 'base32:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'))),
-		))),
-	)));
-	$_SESSION = array();
-	$GLOBALS['adminer_mfa_current_user'] = 'alice@%';
-	$mysqlPost("'alice'");
-	$pV1Quoted = new AdminerLoginMfa($v1Quoted);
-	check_otp($pV1Quoted->login("'alice'", 'pass') === 'One-Time Password required.', "v1 required user typed as 'alice' asks for the OTP");
-	@unlink($v1Quoted);
-
-	// Other drivers log in the typed name and don't query the server
-	$_SESSION = array();
-	$GLOBALS['adminer_mfa_queries'] = array();
-	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'charlie_db', 'otp' => ''));
-	$pPg = new AdminerLoginMfa($tmp);
-	check_otp($pPg->login('charlie_db', 'pass') === null && empty($GLOBALS['adminer_mfa_queries']), 'PostgreSQL login does not query CURRENT_USER()');
+	$_POST = array('auth' => array('server' => 'nosuch', 'username' => 'scoped'));
+	$pScoped = new TestLoginMfa(array('version' => 1, 'users' => array('pgsql@PostgreSQL' => array('scoped' => array(
+		'required' => true,
+		'authenticators' => array(array('type' => 'totp', 'id' => 'a', 'active' => true, 'data' => array('secret' => 'base32:' . $rfcSecret))),
+	)))));
+	check_otp($pScoped->login('scoped', 'pass') === 'One-Time Password required.', 'Forged server does not skip a record scoped to the real server');
 	$_POST = array();
 	$_SESSION = array();
 	unset($GLOBALS['adminer_mfa_current_user']);

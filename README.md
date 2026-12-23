@@ -209,6 +209,8 @@ new AdminerLoginMfa('/var/lib/adminer/totp_secrets.json');
 new AdminerLoginMfa(function ($driver, $server, $username) {
 	// Return a list of secret strings (v0), a list of authenticator arrays,
 	// or array('required' => true, 'authenticators' => array(...)) (v1).
+	// Called for each name the user is known by: the typed one and, for MySQL,
+	// MariaDB and PostgreSQL, the account the server logged in.
 	return lookup_user_mfa($driver, $server, $username);
 });
 ```

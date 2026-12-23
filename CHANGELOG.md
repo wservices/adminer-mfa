@@ -2,6 +2,32 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.2 (2026-12-23)
+
+### Security
+
+- With `require_all` off, a user who must give a one-time code could read data
+  without one: `login()` took the driver and server from `$_POST["auth"]`,
+  which Adminer ignores when the CSRF token is wrong while it still opens the
+  connection of the session. A request naming another server or driver there
+  was checked against the wrong MFA settings. `login()` now uses the driver
+  and server Adminer has connected to. The database password was still needed,
+  and Adminer refuses changes with a wrong token.
+- MySQL proxy users who must give a code could skip it by typing their name in
+  quotes or with a NUL byte. `login()` now also looks up `USER()`, the name
+  the client logged in with.
+- PostgreSQL cuts user names to 63 bytes, so a user with a name of that length
+  could skip the code by typing more characters. `login()` now looks up
+  `session_user`, and fails closed if it can't be read.
+
+### Fixed
+
+- MySQL and MariaDB users with an expired password get in again to set a new
+  one (after their one-time code, if they need one) instead of "2FA
+  configuration error.", a regression in 0.3.1.
+
+All reported by kta1kri.
+
 ## 0.3.1 (2026-12-23)
 
 ### Security
