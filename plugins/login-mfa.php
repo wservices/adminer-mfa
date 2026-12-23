@@ -78,13 +78,19 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$driver = $this->resolveDriver();
 			$server = $this->resolveServer();
 			$username = (isset($_POST["auth"]["username"]) ? (string) $_POST["auth"]["username"] : "");
-			$slotKey = $this->sessionKey($driver, $server, $username);
+			// The account MySQL or MariaDB will log in can differ from the typed name; see mfaUsername()
+			$serverName = $this->serverSideUsername($driver, $username);
 			if (isset($_SESSION["otp_verified"]) && is_array($_SESSION["otp_verified"])) {
-				unset($_SESSION["otp_verified"][$slotKey]);
+				unset($_SESSION["otp_verified"][$this->sessionKey($driver, $server, $username)]);
+				unset($_SESSION["otp_verified"][$this->sessionKey($driver, $server, $serverName)]);
 			}
 			$config = $this->loadConfig();
-			$mustStripPermanent = ($config === false)
-				|| ($this->userRequiresOtp($driver, $server, $username) && !$this->otpValid($driver, $server, $username, $otp, false));
+			$mustStripPermanent = ($config === false);
+			foreach (array_unique(array($username, $serverName)) as $name) {
+				if ($this->userRequiresOtp($driver, $server, $name) && !$this->otpValid($driver, $server, $name, $otp, false)) {
+					$mustStripPermanent = true;
+				}
+			}
 			if ($mustStripPermanent) {
 				unset($_POST["auth"]["permanent"]); // the permanent login is created before verifying the OTP and it would skip it forever
 			}
@@ -189,14 +195,21 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	) {
 		$driver = $this->resolveDriver();
 		$server = $this->resolveServer();
-		$username = (string) $login;
-		$slotKey = $this->sessionKey($driver, $server, $username);
+		$typed = (string) $login;
 
 		$config = $this->loadConfig();
 		if ($config === false) {
-			$this->clearPendingOtpInput($slotKey, false);
+			$this->clearPendingOtpInput($this->sessionKey($driver, $server, $typed), false);
 			return $this->lang('2FA configuration error.');
 		}
+
+		$username = $this->mfaUsername($driver, $server, $typed);
+		if ($username === null) {
+			// The logged-in account could not be read, so neither can its MFA settings: fail closed
+			$this->clearPendingOtpInput($this->sessionKey($driver, $server, $typed), false);
+			return $this->lang('2FA configuration error.');
+		}
+		$slotKey = $this->sessionKey($driver, $server, $username);
 
 		$userConfig = $this->resolveUserConfig($driver, $server, $username);
 		if (!$this->userConfigRequiresMfa($userConfig)) {
@@ -907,6 +920,69 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			return (string) constant('SERVER');
 		}
 		return '';
+	}
+
+	/** The user name whose MFA settings apply to the login that has just connected
+	* MySQL and MariaDB log a client in under a name other than the typed one when it is
+	* enclosed in single quotes ('alice' logs in alice), contains a NUL byte (alice\0x logs in
+	* alice) or is longer than the server allows. So for them the account the server logged in,
+	* CURRENT_USER(), decides; the typed name still does if it is the one that requires MFA,
+	* e.g. for a proxy user. Other drivers log in the typed name.
+	* @param string $driver
+	* @param string $server
+	* @param string $typed
+	* @return string|null null if the logged-in account can't be read
+	*/
+	private function mfaUsername($driver, $server, $typed) {
+		if ($this->normalizeDriver($driver) !== 'server') {
+			return $typed;
+		}
+		$account = $this->currentDatabaseUser();
+		if ($account === null) {
+			return null;
+		}
+		if ($account !== $typed
+			&& !$this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $account))
+			&& $this->userConfigRequiresMfa($this->resolveUserConfig($driver, $server, $typed))
+		) {
+			return $typed;
+		}
+		return $account;
+	}
+
+	/** The user part of CURRENT_USER() on the connection Adminer has just opened
+	* @return string|null
+	*/
+	private function currentDatabaseUser() {
+		if (!function_exists('Adminer\\get_val')) {
+			return null;
+		}
+		$current = Adminer\get_val("SELECT CURRENT_USER()");
+		if (!is_string($current) || $current === '') {
+			return null;
+		}
+		return (string) preg_replace('~@[^@]*$~', '', $current);
+	}
+
+	/** The name MySQL and MariaDB will log in for a typed one, before connecting
+	* Used where there is no connection yet (the login form's POST); login() asks the server.
+	* The server ends the name at a NUL byte and strips one pair of enclosing single quotes.
+	* @param string $driver
+	* @param string $username
+	* @return string
+	*/
+	private function serverSideUsername($driver, $username) {
+		if ($this->normalizeDriver($driver) !== 'server') {
+			return $username;
+		}
+		$pos = strpos($username, "\0");
+		if ($pos !== false) {
+			$username = substr($username, 0, $pos);
+		}
+		if (strlen($username) > 1 && $username[0] === "'" && substr($username, -1) === "'") {
+			$username = substr($username, 1, -1);
+		}
+		return $username;
 	}
 
 	private function sessionKey($driver, $server, $username) {

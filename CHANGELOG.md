@@ -2,6 +2,22 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.1 (2026-12-23)
+
+### Security
+
+- MySQL and MariaDB users who must give a one-time code could log in without
+  one by typing their user name in single quotes (`'alice'`) or with a NUL
+  byte and anything after it (`alice%00x`): the server logs such a name in as
+  `alice`, but the plugin looked up the typed name, found no MFA settings for
+  it and, with `require_all` off, asked for no code. The database password was
+  still needed. For MySQL and MariaDB, `login()` now looks up the account the
+  server logged in (`CURRENT_USER()`), and still the typed name if that is
+  the one with MFA; if the account can't be read, the login fails closed. A
+  permanent login is no longer kept for such a spelling either. PostgreSQL
+  and the other drivers log in the typed name and are unchanged. Reported by
+  kta1kri.
+
 ## 0.3.0 (2026-12-19)
 
 ### Added

@@ -27,6 +27,12 @@ namespace Adminer {
 
 	function stop_session() {
 	}
+
+	// The query login() sends on the open connection; tests set the account it returns
+	function get_val($query, $field = 0, $conn = null) {
+		$GLOBALS['adminer_mfa_queries'][] = $query;
+		return (array_key_exists('adminer_mfa_current_user', $GLOBALS) ? $GLOBALS['adminer_mfa_current_user'] : false);
+	}
 }
 
 namespace {
@@ -530,6 +536,89 @@ namespace {
 	$htmlJsonHelp = $pJsonHelp->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(strpos($htmlJsonHelp, '<small>phpinfo</small>') !== false, 'JSON settings.otp_help renders safely as text and never invokes PHP callables');
 	@unlink($v1HelpFile);
+
+	// 11. MySQL and MariaDB log in a name other than the typed one: 'bob_db' and bob_db\0x log in
+	// bob_db. MFA must follow the account the server logged in (CURRENT_USER()).
+	$mysqlPost = function ($username, $otp = '', $permanent = false) {
+		$_POST = array('auth' => array('driver' => 'server', 'server' => 'MySQL', 'username' => $username, 'otp' => $otp));
+		if ($permanent) {
+			$_POST['auth']['permanent'] = '1';
+		}
+	};
+	foreach (array("'bob_db'", "bob_db\0x") as $spelling) {
+		$label = addcslashes($spelling, "\0");
+		$_SESSION = array();
+		$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
+		$mysqlPost($spelling, '', true);
+		$pSpelled = new AdminerLoginMfa($tmp);
+		check_otp(!isset($_POST['auth']['permanent']), "MySQL user name $label of a 2FA user drops the permanent login");
+		check_otp($pSpelled->login($spelling, 'pass') === 'One-Time Password required.', "MySQL user name $label of a 2FA user asks for the OTP");
+		$mysqlPost($spelling, '000000');
+		$pSpelledWrong = new AdminerLoginMfa($tmp);
+		check_otp($pSpelledWrong->login($spelling, 'pass') === 'Invalid OTP.', "MySQL user name $label with a wrong OTP is refused");
+	}
+
+	// The typed spelling with bob_db's code logs in, verified as bob_db
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_current_user'] = 'bob_db@localhost';
+	$bobCode = $plugin->getOtp((int) floor(time() / 30), AdminerLoginMfa::base32Decode($backupSecret));
+	$mysqlPost("'bob_db'", $bobCode);
+	$pSpelledOk = new AdminerLoginMfa($tmp);
+	check_otp($pSpelledOk->login("'bob_db'", 'pass') === null, "MySQL user name 'bob_db' with bob_db's OTP logs in");
+	check_otp(!empty($_SESSION['otp_verified']["server\0MySQL\0bob_db"]), 'The verified session is the account the server logged in');
+
+	// A user without MFA still logs in under any spelling, and the plain name is unchanged
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_current_user'] = 'charlie_db@%';
+	$mysqlPost("'charlie_db'");
+	$pOptOut = new AdminerLoginMfa($tmp);
+	check_otp($pOptOut->login("'charlie_db'", 'pass') === null, 'MySQL user without MFA logs in under a quoted name');
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_current_user'] = 'bob_db@%';
+	$mysqlPost('bob_db');
+	$pPlain = new AdminerLoginMfa($tmp);
+	check_otp($pPlain->login('bob_db', 'pass') === 'One-Time Password required.', 'Plain MySQL 2FA user name still asks for the OTP');
+
+	// A typed name that requires MFA still does if the server logs in another account (proxy user)
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_current_user'] = 'proxied_db@%';
+	$mysqlPost('bob_db');
+	$pProxy = new AdminerLoginMfa($tmp);
+	check_otp($pProxy->login('bob_db', 'pass') === 'One-Time Password required.', 'Typed 2FA user logged in as a proxied account still asks for the OTP');
+
+	// If the logged-in account can't be read, the login fails closed
+	$_SESSION = array();
+	unset($GLOBALS['adminer_mfa_current_user']);
+	$mysqlPost('charlie_db');
+	$pUnknown = new AdminerLoginMfa($tmp);
+	check_otp($pUnknown->login('charlie_db', 'pass') === '2FA configuration error.', 'Unreadable CURRENT_USER() fails closed');
+
+	// The reporter's v1 configuration: per-user required, require_all off
+	$v1Quoted = tempnam(sys_get_temp_dir(), 'adminer_mfa_quoted_') . '.json';
+	file_put_contents($v1Quoted, json_encode(array(
+		'version' => 1,
+		'settings' => array('require_all' => false),
+		'users' => array('mysql' => array('alice' => array(
+			'required' => true,
+			'authenticators' => array(array('type' => 'totp', 'id' => 'panel', 'active' => true, 'data' => array('secret' => 'base32:JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'))),
+		))),
+	)));
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_current_user'] = 'alice@%';
+	$mysqlPost("'alice'");
+	$pV1Quoted = new AdminerLoginMfa($v1Quoted);
+	check_otp($pV1Quoted->login("'alice'", 'pass') === 'One-Time Password required.', "v1 required user typed as 'alice' asks for the OTP");
+	@unlink($v1Quoted);
+
+	// Other drivers log in the typed name and don't query the server
+	$_SESSION = array();
+	$GLOBALS['adminer_mfa_queries'] = array();
+	$_POST = array('auth' => array('driver' => 'pgsql', 'server' => 'PostgreSQL', 'username' => 'charlie_db', 'otp' => ''));
+	$pPg = new AdminerLoginMfa($tmp);
+	check_otp($pPg->login('charlie_db', 'pass') === null && empty($GLOBALS['adminer_mfa_queries']), 'PostgreSQL login does not query CURRENT_USER()');
+	$_POST = array();
+	$_SESSION = array();
+	unset($GLOBALS['adminer_mfa_current_user']);
 
 	@unlink($tmp);
 	@unlink($corrupt);
