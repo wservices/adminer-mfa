@@ -971,7 +971,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			if ($name === null) {
 				// With an expired password the server only allows setting a new one. Let the user do that if
 				// the typed name can't be another spelling: no quotes or NUL byte, nor long enough to be cut.
-				$expired = ($this->lastErrorNumber() === 1820);
+				// Only on MariaDB: a MySQL proxy user gets another account, which can't be read here.
+				$expired = ($this->lastErrorNumber() === 1820 && $this->isMariaDb());
 				return ($expired && preg_match('~^[\w.-]{1,32}$~D', $typed) ? array() : null);
 			}
 			$names[] = (string) preg_replace('~@[^@]*$~D', '', $name);
@@ -989,6 +990,11 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	private function lastErrorNumber() {
 		$connection = (function_exists('Adminer\\connection') ? Adminer\connection() : null);
 		return (is_object($connection) && isset($connection->errno) ? (int) $connection->errno : 0);
+	}
+
+	private function isMariaDb() {
+		$connection = (function_exists('Adminer\\connection') ? Adminer\connection() : null);
+		return (is_object($connection) && isset($connection->flavor) && $connection->flavor === 'maria');
 	}
 
 	/** The name the server will log in for a typed one, before connecting

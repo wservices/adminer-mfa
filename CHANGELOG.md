@@ -2,6 +2,17 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.3 (2026-12-23)
+
+### Security
+
+- With `require_all` off, a MySQL proxy user with an expired password was let
+  in without a one-time code even if the account they are proxied to requires
+  one, on servers that keep such connections open
+  (`disconnect_on_expired_password=OFF`, not the default). The exception for
+  expired passwords of 0.3.2 now applies to MariaDB only; MySQL users with an
+  expired password are refused, as in 0.3.1. Reported by kta1kri.
+
 ## 0.3.2 (2026-12-23)
 
 ### Security

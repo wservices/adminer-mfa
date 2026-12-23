@@ -44,7 +44,10 @@ namespace Adminer {
 	}
 
 	function connection() {
-		return (object) array('errno' => (isset($GLOBALS['adminer_mfa_errno']) ? $GLOBALS['adminer_mfa_errno'] : 0));
+		return (object) array(
+			'errno' => (isset($GLOBALS['adminer_mfa_errno']) ? $GLOBALS['adminer_mfa_errno'] : 0),
+			'flavor' => (isset($GLOBALS['adminer_mfa_flavor']) ? $GLOBALS['adminer_mfa_flavor'] : 'mysql'),
+		);
 	}
 }
 
@@ -221,16 +224,25 @@ namespace {
 		check_otp($pProxyQuoted->login("'bob_db'", 'pass') === 'One-Time Password required.', "Proxy 2FA user typed as 'bob_db' asks for the OTP");
 		unset($GLOBALS['adminer_mfa_client_user']);
 
-		// An expired password (error 1820) hides the account; the user may log in to set a new one
+		// An expired password (error 1820) hides the account; a MariaDB user may log in to set a new one
+		$GLOBALS['adminer_mfa_flavor'] = 'maria';
 		unset($GLOBALS['adminer_mfa_current_user']);
 		$GLOBALS['adminer_mfa_errno'] = 1820;
 		foreach (array('charlie_db' => null, 'bob_db' => 'One-Time Password required.', "'bob_db'" => '2FA configuration error.', "bob_db\0x" => '2FA configuration error.', str_repeat('b', 33) => '2FA configuration error.') as $name => $expected) {
 			$_SESSION = array();
 			$mysqlPost($name);
 			$pExpired = new TestLoginMfa($tmp);
-			check_otp($pExpired->login($name, 'pass') === $expected, 'MySQL user ' . addcslashes($name, "\0") . ' with an expired password gets ' . json_encode($expected));
+			check_otp($pExpired->login($name, 'pass') === $expected, 'MariaDB user ' . addcslashes($name, "\0") . ' with an expired password gets ' . json_encode($expected));
 		}
-		unset($GLOBALS['adminer_mfa_errno']);
+		// On MySQL it could be a proxy user, whose account may require MFA
+		$GLOBALS['adminer_mfa_flavor'] = 'mysql';
+		foreach (array('charlie_db', 'bob_db') as $name) {
+			$_SESSION = array();
+			$mysqlPost($name);
+			$pExpired = new TestLoginMfa($tmp);
+			check_otp($pExpired->login($name, 'pass') === '2FA configuration error.', "MySQL user $name with an expired password is refused");
+		}
+		unset($GLOBALS['adminer_mfa_errno'], $GLOBALS['adminer_mfa_flavor']);
 
 		// $_POST["auth"] with a wrong CSRF token must not choose whose MFA settings apply
 		foreach (array(array('server' => 'PostgreSQL', 'driver' => 'pgsql'), array('server' => 'nosuch', 'driver' => null), array('driver' => 'sqlite')) as $forged) {
