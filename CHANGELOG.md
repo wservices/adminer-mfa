@@ -2,6 +2,30 @@
 
 All notable changes to `adminer-mfa` are documented in this file.
 
+## 0.3.5 (2026-12-26)
+
+### Security
+
+- Count invalid codes per user over all sessions and addresses: after 10 in a
+  row (`max_failures`), the user's logins are refused for 30 minutes
+  (`lockout`). Before, only Adminer's limit per IP address applied, so somebody
+  with the database password and many addresses could keep guessing.
+- Accept each TOTP code only once over all sessions. Before, a used code worked
+  again in another session until its time window ended.
+- With `require_all` off, refuse users whose record can't be understood (e.g.
+  empty, an authenticator without `type`, `required` as a string) instead of
+  letting them in without a code. The same applies to a `$secret` of `false` or
+  `null` and to users written beside `users` in the v1 format. `users` and
+  `settings` without `version` are read as v1.
+
+### Upgrading
+
+- PHP must be able to write `adminer-mfa-state.json` in its temporary directory,
+  or the file set in the new `state_file` option. Set it if other users of the
+  server can write to the temporary directory.
+- A listed user with an empty device list is refused now. Remove the user, or
+  use `{"required": false, "authenticators": []}`.
+
 ## 0.3.4 (2026-12-23)
 
 ### Security

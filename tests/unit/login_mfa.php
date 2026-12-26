@@ -63,8 +63,23 @@ namespace Adminer {
 namespace {
 	require __DIR__ . "/../../plugins/login-mfa.php";
 
+	function test_state_file() {
+		static $n = 0;
+		$filename = sys_get_temp_dir() . '/adminer_mfa_state_' . getmypid() . '_' . (++$n) . '.json';
+		register_shutdown_function(function () use ($filename) {
+			@unlink($filename);
+		});
+		return $filename;
+	}
+
 	// Remembers the name typed at login for the get_val() stub
 	class TestLoginMfa extends AdminerLoginMfa {
+		// A state file for each instance, unless the test shares one: most tests repeat logins of the same users
+		function __construct(#[\SensitiveParameter] $secret, $requireAll = null, $digits = null, $period = null, $window = null, $options = array()) {
+			$options += array('state_file' => test_state_file());
+			parent::__construct($secret, $requireAll, $digits, $period, $window, $options);
+		}
+
 		function login($login, #[\SensitiveParameter] $password) {
 			$GLOBALS['adminer_mfa_typed'] = $login;
 			return parent::login($login, $password);
@@ -972,6 +987,144 @@ namespace {
 	));
 	$hostlessHtml = $pHostless->loginFormField('password', '<tr><th>Password<td>', '<input type="password">');
 	check_otp(strpos($hostlessHtml, '<a ') === false && strpos($hostlessHtml, '<small>Open Panel.</small>') !== false, 'Hostless https://?foo=bar link_url is rejected');
+
+	// 15. A listed user or a configuration that can't be understood fails closed, with require_all off (v0.3.5)
+	$totpAuth = array('type' => 'totp', 'data' => array('secret' => $rfcSecret));
+	$malformed = array(
+		'empty string' => array('pgsql' => array('broken_user' => '')),
+		'null' => array('pgsql' => array('broken_user' => null)),
+		'empty device list' => array('pgsql' => array('broken_user' => array())),
+		'empty secret in a device list' => array('pgsql' => array('broken_user' => array($rfcSecret, ''))),
+		'authenticator without type' => array('version' => 1, 'users' => array('pgsql' => array('broken_user' => array('authenticators' => array(array('data' => array('secret' => $rfcSecret))))))),
+		'one of two authenticators without type' => array('version' => 1, 'users' => array('pgsql' => array('broken_user' => array('authenticators' => array($totpAuth, array('data' => array())))))),
+		'required as a string' => array('version' => 1, 'users' => array('pgsql' => array('broken_user' => array('required' => 'true', 'authenticators' => array())))),
+		'authenticators as a string' => array('version' => 1, 'users' => array('pgsql' => array('broken_user' => array('authenticators' => $rfcSecret)))),
+		'users beside "users"' => array('version' => 1, 'pgsql' => array('broken_user' => array($rfcSecret))),
+		'false' => false,
+		'null secret' => null,
+		'list with an empty secret' => array($rfcSecret, ''),
+	);
+	foreach ($malformed as $name => $malformedSecret) {
+		$_SESSION = array();
+		$pMalformed = new TestLoginMfa($malformedSecret, false);
+		check_otp($pMalformed->login('broken_user', 'pass') === '2FA configuration error.', "Fails closed: $name");
+	}
+	foreach (array(
+		'users without version' => array('users' => array('pgsql' => array('listed_user' => array($rfcSecret)))),
+		'required without authenticators' => array('version' => 1, 'users' => array('pgsql' => array('listed_user' => array('required' => true)))),
+		'settings.require_all without version' => array('settings' => array('require_all' => true)),
+	) as $name => $listedConfig) {
+		$_SESSION = array();
+		$pListed = new TestLoginMfa($listedConfig);
+		check_otp($pListed->login('listed_user', 'pass') === 'One-Time Password required.', "Requires a code: $name");
+	}
+	foreach (array(
+		'unlisted user' => array('pgsql' => array('other_user' => array($rfcSecret))),
+		'empty map' => array(),
+		'required false' => array('version' => 1, 'users' => array('pgsql' => array('free_user' => array('required' => false, 'authenticators' => array())))),
+		'callback returning null' => function ($driver, $server, $username) {
+			return null;
+		},
+		'callback returning an empty array' => function ($driver, $server, $username) {
+			return array();
+		},
+	) as $name => $freeConfig) {
+		$_SESSION = array();
+		$pFree = new TestLoginMfa($freeConfig, false);
+		check_otp($pFree->login('free_user', 'pass') === null, "Still needs no code: $name");
+	}
+	$pUsersName = new TestLoginMfa(array('users' => array($rfcSecret)));
+	$_SESSION = array();
+	check_otp($pUsersName->login('users', 'pass') === 'One-Time Password required.', 'v0 user called "users" keeps their devices');
+
+	// 16. Used codes and invalid codes count in all sessions (v0.3.5)
+	$sharedTime = 1700010000;
+	$sharedFile = test_state_file();
+	$sharedOptions = array('state_file' => $sharedFile, 'max_failures' => 3, 'lockout' => 600, 'clock' => function () use (&$sharedTime) {
+		return $sharedTime;
+	});
+	$sharedConfig = array('pgsql' => array('shared_user' => array($rfcSecret, $backupSecret), 'other_user' => array($backupSecret)));
+	$newSessionLogin = function ($username, $otp, $options = array()) use ($sharedConfig, $sharedOptions) {
+		$_SESSION = array('otp' => $otp);
+		$plugin = new TestLoginMfa($sharedConfig, null, null, null, null, $options + $sharedOptions);
+		return $plugin->login($username, 'pass');
+	};
+	$codeOf = function ($secret) use (&$sharedTime, $legacy) {
+		return $legacy->getOtp((int) floor($sharedTime / 30), AdminerLoginMfa::base32Decode($secret));
+	};
+	$tooMany = 'Too many invalid one-time codes for this user. Try again later.';
+	$usedCode = $codeOf($rfcSecret);
+	check_otp($newSessionLogin('shared_user', $usedCode) === null, 'Code accepted once');
+	check_otp($newSessionLogin('shared_user', $usedCode) === 'Invalid OTP.', 'Used code refused in another session');
+	check_otp($newSessionLogin('shared_user', $codeOf($backupSecret)) === null, 'Another device of the same user still works');
+	$sharedTime += 30;
+	check_otp($newSessionLogin('shared_user', $usedCode) === 'Invalid OTP.', 'Used code refused in the next time step');
+	check_otp($newSessionLogin('shared_user', $codeOf($rfcSecret)) === null, 'Next code accepted');
+	check_otp((fileperms($sharedFile) & 0777) === 0600, 'State file is private');
+	$sharedState = (string) file_get_contents($sharedFile);
+	check_otp(strpos($sharedState, 'shared_user') === false && strpos($sharedState, $rfcSecret) === false, 'State file contains no user names or secrets');
+
+	$sharedTime += 60;
+	for ($i = 0; $i < 3; $i++) {
+		check_otp($newSessionLogin('shared_user', '000000') === 'Invalid OTP.', 'Invalid code refused in a new session');
+	}
+	check_otp($newSessionLogin('shared_user', $codeOf($rfcSecret)) === $tooMany, 'Locked after max_failures in different sessions, even with a valid code');
+	check_otp(empty($_SESSION['otp_verified']), 'Locked user is not verified');
+	check_otp($newSessionLogin('other_user', $codeOf($backupSecret)) === null, 'Other users are not locked');
+	$sharedTime += 601;
+	check_otp($newSessionLogin('shared_user', '000000') === 'Invalid OTP.', 'One try after the lockout');
+	check_otp($newSessionLogin('shared_user', $codeOf($rfcSecret)) === $tooMany, 'An invalid code after the lockout locks again');
+	$sharedTime += 601;
+	check_otp($newSessionLogin('shared_user', $codeOf($rfcSecret)) === null, 'Valid code after the lockout');
+	check_otp($newSessionLogin('shared_user', '000000') === 'Invalid OTP.' && $newSessionLogin('shared_user', '000000') === 'Invalid OTP.', 'A valid code resets the count');
+	$sharedTime += 86401;
+	check_otp($newSessionLogin('other_user', $codeOf($backupSecret)) === null, 'Login a day later');
+	check_otp(count((array) json_decode((string) file_get_contents($sharedFile), true)) === 1, 'Old entries are removed from the state file');
+
+	// An existing session stays logged in while the user is locked
+	$_SESSION = array('otp' => $codeOf($rfcSecret));
+	$pKept = new TestLoginMfa($sharedConfig, null, null, null, null, $sharedOptions);
+	check_otp($pKept->login('shared_user', 'pass') === null, 'Login before the lockout');
+	$keptSession = $_SESSION;
+	for ($i = 0; $i < 3; $i++) {
+		$newSessionLogin('shared_user', '000000');
+	}
+	$_SESSION = $keptSession;
+	check_otp($pKept->login('shared_user', 'pass') === null, 'Verified session survives the lockout');
+
+	// Codes are refused if they can't be recorded
+	$errorLog = ini_set('error_log', '/dev/null');
+	$sharedTime += 60;
+	check_otp($newSessionLogin('other_user', $codeOf($backupSecret), array('state_file' => sys_get_temp_dir() . '/adminer_mfa_missing_dir/state.json')) === '2FA configuration error.', 'Fails closed without a state file');
+	$linkFile = test_state_file();
+	symlink($sharedFile, $linkFile);
+	check_otp($newSessionLogin('other_user', $codeOf($backupSecret), array('state_file' => $linkFile)) === '2FA configuration error.', 'Refuses a symbolic link as the state file');
+	if (is_writable('/dev/full')) {
+		check_otp($newSessionLogin('other_user', $codeOf($backupSecret), array('state_file' => '/dev/full')) === '2FA configuration error.', 'Fails closed if the state file can\'t be written');
+	}
+	ini_set('error_log', (string) $errorLog);
+
+	// Parallel logins with one code: only one gets in
+	if (function_exists('pcntl_fork')) {
+		$sharedTime += 60;
+		$parallelCode = $codeOf($rfcSecret);
+		$parallelFile = test_state_file();
+		$children = array();
+		for ($i = 0; $i < 8; $i++) {
+			$pid = pcntl_fork();
+			if (!$pid) {
+				$result = $newSessionLogin('shared_user', $parallelCode, array('state_file' => $parallelFile, 'max_failures' => 100));
+				posix_kill(posix_getpid(), ($result === null ? SIGTERM : SIGKILL)); // without the shutdown functions of the parent
+			}
+			$children[] = $pid;
+		}
+		$accepted = 0;
+		foreach ($children as $pid) {
+			pcntl_waitpid($pid, $status);
+			$accepted += (pcntl_wtermsig($status) === SIGTERM ? 1 : 0);
+		}
+		check_otp($accepted === 1, "Parallel logins with one code: $accepted accepted");
+	}
 
 	exit($errors ? 1 : 0);
 }

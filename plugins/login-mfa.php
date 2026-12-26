@@ -7,8 +7,8 @@
 *   - Backwards-compatible v0 formats: single shared secret, multiple TOTP devices per user,
 *     per-user or per-driver secret maps, legacy JSON files, or a dynamic callback.
 * List this plugin after AdminerLoginServers so the driver is resolved from the selected server.
-* Note: TOTP replay protection tracks the last used time slot per PHP session; preventing
-* cross-session replay within the time window requires external state (e.g. via a callable).
+* Used codes and invalid codes of each user are recorded in a file shared by all sessions
+* (option state_file); Adminer refuses logins that need a code if it can't write it.
 * Examples:
 *   new AdminerLoginMfa(base64_decode("SECRET")) // legacy single shared secret
 *   new AdminerLoginMfa(array(base64_decode("PHONE"), base64_decode("BACKUP"))) // multiple devices
@@ -45,7 +45,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param int|null $digits number of TOTP digits (default 6, range 6..8)
 	* @param int|null $period TOTP time step in seconds (default 30)
 	* @param int|null $window allowed +/- time-step skew (default 1, range 0..10)
-	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown, otp_help, session_ttl, case_insensitive_usernames, allow_mariadb_expired_password)
+	* @param array<string, mixed> $options optional runtime settings (mail_sender, email_from, email_subject, email_body, email_digits, email_ttl, email_max_attempts, email_resend_cooldown, otp_help, session_ttl, case_insensitive_usernames, allow_mariadb_expired_password, state_file, max_failures, lockout)
 	*/
 	function __construct(
 		#[\SensitiveParameter]
@@ -311,46 +311,60 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			return $this->lang('One-Time Password required.');
 		}
 
+		// Shared by all sessions, and locked until the code is judged, so that parallel requests count too
+		$state = $this->openState();
+		if ($state === null) {
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
+			return $this->lang('2FA configuration error.');
+		}
+		$account = $this->stateAccount($driver, $username);
+		if ($this->isAccountLocked($state['data'], $account)) {
+			$this->closeState($state);
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
+			return $this->lang('Too many invalid one-time codes for this user. Try again later.');
+		}
+
+		$emailStatus = 'none';
+		$matched = null;
 		if (!empty($totpAuths)) {
+			$matched = $this->matchTotpSlot($driver, $server, $username, $otp, null, $totpAuths, $this->usedSlots($state['data'], $account));
+		}
+		if ($matched === null && !empty($emailAuths)) {
+			$emailStatus = $this->verifyEmailOtp($slotKey, $otp, true);
+		}
+		$valid = ($matched !== null || $emailStatus === 'valid');
+		if ($valid) {
+			$this->recordValidCode($state['data'], $account, $matched);
+		} else {
+			$this->recordInvalidCode($state['data'], $account);
+		}
+		if (!$this->closeState($state, true)) {
+			// A code that can't be counted must not be accepted
+			$this->clearPendingOtpInput($slotKey, $typedKey, true);
+			return $this->lang('2FA configuration error.');
+		}
+
+		if ($valid) {
 			Adminer\restart_session();
 			try {
-				$matched = $this->matchTotpSlot($driver, $server, $username, $otp, null, $totpAuths);
+				$this->unsetPendingOtpKeys($slotKey, $typedKey);
+				if (isset($_SESSION["otp_email"]) && is_array($_SESSION["otp_email"])) {
+					unset($_SESSION["otp_email"][$slotKey]);
+				}
+				if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
+					unset($_SESSION["otp_email_cooldown"][$slotKey]);
+				}
 				if ($matched !== null) {
-					$this->unsetPendingOtpKeys($slotKey, $typedKey);
-					if (isset($_SESSION["otp_email"]) && is_array($_SESSION["otp_email"])) {
-						unset($_SESSION["otp_email"][$slotKey]);
-					}
-					if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
-						unset($_SESSION["otp_email_cooldown"][$slotKey]);
-					}
 					if (!isset($_SESSION["otp_last_slot"]) || !is_array($_SESSION["otp_last_slot"])) {
 						$_SESSION["otp_last_slot"] = array();
 					}
 					$_SESSION["otp_last_slot"][$matched['key']] = $matched['slot'];
-					$this->markSessionOtpVerified($slotKey, $typedKey, $authFingerprint);
-					return;
 				}
+				$this->markSessionOtpVerified($slotKey, $typedKey, $authFingerprint);
 			} finally {
 				Adminer\stop_session();
 			}
-		}
-
-		$emailStatus = 'none';
-		if (!empty($emailAuths)) {
-			$emailStatus = $this->verifyEmailOtp($slotKey, $otp, true);
-			if ($emailStatus === 'valid') {
-				Adminer\restart_session();
-				try {
-					$this->unsetPendingOtpKeys($slotKey, $typedKey);
-					if (isset($_SESSION["otp_email_cooldown"]) && is_array($_SESSION["otp_email_cooldown"])) {
-						unset($_SESSION["otp_email_cooldown"][$slotKey]);
-					}
-					$this->markSessionOtpVerified($slotKey, $typedKey, $authFingerprint);
-				} finally {
-					Adminer\stop_session();
-				}
-				return;
-			}
+			return;
 		}
 
 		$this->clearPendingOtpInput($slotKey, $typedKey, true);
@@ -804,7 +818,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 	* @param list<array<string, mixed>>|null $totpAuths
 	* @return array{slot: int, key: string}|null
 	*/
-	private function matchTotpSlot($driver, $server, $username, $otp, $now = null, $totpAuths = null) {
+	private function matchTotpSlot($driver, $server, $username, $otp, $now = null, $totpAuths = null, $usedSlots = array()) {
 		$otp = preg_replace('/\s+/', '', trim((string) $otp));
 		if (!preg_match('/^\d{6,8}$/', $otp)) {
 			return null;
@@ -862,6 +876,10 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			$authId = (isset($auth['id']) && is_string($auth['id']) && $auth['id'] !== '' ? 'id:' . $auth['id'] : 'idx:' . $idx . ':' . $authPeriod);
 			$replayKey = $slotKey . "\0" . $authId;
 			$lastSlot = (isset($_SESSION["otp_last_slot"][$replayKey]) ? (int) $_SESSION["otp_last_slot"][$replayKey] : null);
+			$usedKey = hash_hmac('sha256', $algorithm . ' ' . $authPeriod, $binarySecret);
+			if (isset($usedSlots[$usedKey]) && ($lastSlot === null || $usedSlots[$usedKey] > $lastSlot)) {
+				$lastSlot = $usedSlots[$usedKey];
+			}
 			$timeSlot = (int) floor($timestamp / $authPeriod);
 			foreach ($skews as $skew) {
 				$candidateSlot = $timeSlot + $skew;
@@ -873,11 +891,163 @@ class AdminerLoginMfa extends Adminer\Plugin {
 				}
 				$expected = $this->getOtp($candidateSlot, $binarySecret, $authDigits, $algorithm);
 				if ($expected !== '' && hash_equals($expected, $otp)) {
-					return array('slot' => $candidateSlot, 'key' => $replayKey);
+					return array(
+						'slot' => $candidateSlot,
+						'key' => $replayKey,
+						'used' => $usedKey,
+						'expires' => ($candidateSlot + $window + 1) * $authPeriod,
+					);
 				}
 			}
 		}
 		return null;
+	}
+
+	/** Open and lock the file that counts invalid codes and remembers used ones for all sessions
+	* @return array{fp: resource, data: array<string, mixed>}|null null if it can't be used safely
+	*/
+	private function openState() {
+		$filename = $this->stateFile();
+		if (is_link($filename)) {
+			error_log("AdminerLoginMfa: the state file is a symbolic link: $filename");
+			return null;
+		}
+		$fp = @fopen($filename, 'c+');
+		if (!$fp) {
+			error_log("AdminerLoginMfa: can't open the state file: $filename");
+			return null;
+		}
+		@chmod($filename, 0600);
+		$stat = fstat($fp);
+		if (function_exists('posix_geteuid') && (!$stat || $stat['uid'] !== posix_geteuid())) {
+			error_log("AdminerLoginMfa: the state file belongs to another user: $filename");
+			fclose($fp);
+			return null;
+		}
+		for ($i = 0; !flock($fp, LOCK_EX | LOCK_NB); $i++) { // no endless wait, the session may be locked meanwhile
+			if ($i >= 100) {
+				error_log("AdminerLoginMfa: can't lock the state file: $filename");
+				fclose($fp);
+				return null;
+			}
+			usleep(50000);
+		}
+		$data = json_decode((string) stream_get_contents($fp), true);
+		return array('fp' => $fp, 'data' => (is_array($data) ? $data : array()));
+	}
+
+	/** Unlock the state file, after writing it if $write
+	* @param array{fp: resource, data: array<string, mixed>} $state
+	* @param bool $write
+	* @return bool false if it couldn't be written
+	*/
+	private function closeState($state, $write = false) {
+		$return = true;
+		if ($write) {
+			$now = $this->now();
+			$data = array();
+			foreach ($state['data'] as $account => $entry) {
+				$entry = $this->pruneStateEntry($entry, $now);
+				if ($entry) {
+					$data[$account] = $entry;
+				}
+			}
+			$json = (string) json_encode($data, JSON_FORCE_OBJECT);
+			$return = rewind($state['fp'])
+				&& fwrite($state['fp'], $json) === strlen($json)
+				&& ftruncate($state['fp'], strlen($json))
+				&& fflush($state['fp'])
+			;
+			if (!$return) {
+				error_log("AdminerLoginMfa: can't write the state file: " . $this->stateFile());
+			}
+		}
+		flock($state['fp'], LOCK_UN);
+		fclose($state['fp']);
+		return $return;
+	}
+
+	private function pruneStateEntry($entry, $now) {
+		$return = array();
+		if (!is_array($entry)) {
+			return $return;
+		}
+		// The count is forgotten a day after the last invalid code
+		if (!empty($entry['failures']) && isset($entry['failed_at']) && $entry['failed_at'] > $now - 86400) {
+			$return['failures'] = (int) $entry['failures'];
+			$return['failed_at'] = (int) $entry['failed_at'];
+		}
+		if (isset($entry['used']) && is_array($entry['used'])) {
+			foreach ($entry['used'] as $key => $used) {
+				if (is_array($used) && isset($used['slot'], $used['expires']) && $used['expires'] >= $now) {
+					$return['used'][$key] = $used;
+				}
+			}
+		}
+		return $return;
+	}
+
+	private function stateFile() {
+		if (isset($this->options['state_file']) && is_string($this->options['state_file']) && $this->options['state_file'] !== '') {
+			return $this->options['state_file'];
+		}
+		return (function_exists('Adminer\\get_temp_dir') ? Adminer\get_temp_dir() : sys_get_temp_dir()) . '/adminer-mfa-state.json';
+	}
+
+	/** Key of a user in the state file; without the server, which can be typed in several ways */
+	private function stateAccount($driver, $username) {
+		$driver = $this->normalizeDriver($driver);
+		if ($this->isCaseInsensitiveUsernameDriver($driver)) {
+			$username = strtolower($username);
+		}
+		return hash('sha256', $driver . "\0" . $username);
+	}
+
+	private function isAccountLocked($data, $account) {
+		$entry = (isset($data[$account]) ? $this->pruneStateEntry($data[$account], $this->now()) : array());
+		return isset($entry['failures'])
+			&& $entry['failures'] >= $this->intOption('max_failures', 10, 1, 1000)
+			&& $entry['failed_at'] > $this->now() - $this->intOption('lockout', 1800, 1, 86400)
+		;
+	}
+
+	private function recordInvalidCode(&$data, $account) {
+		$entry = (isset($data[$account]) ? $this->pruneStateEntry($data[$account], $this->now()) : array());
+		$entry['failures'] = (isset($entry['failures']) ? $entry['failures'] : 0) + 1;
+		$entry['failed_at'] = $this->now();
+		$data[$account] = $entry;
+	}
+
+	private function recordValidCode(&$data, $account, $matched) {
+		$entry = (isset($data[$account]) && is_array($data[$account]) ? $data[$account] : array());
+		unset($entry['failures'], $entry['failed_at']);
+		if ($matched !== null) {
+			$entry['used'][$matched['used']] = array('slot' => $matched['slot'], 'expires' => $matched['expires']);
+		}
+		$data[$account] = $entry;
+	}
+
+	/** @return array<string, int> last used time slot of each secret */
+	private function usedSlots($data, $account) {
+		$return = array();
+		if (isset($data[$account]['used']) && is_array($data[$account]['used'])) {
+			foreach ($data[$account]['used'] as $key => $used) {
+				if (isset($used['slot'])) {
+					$return[$key] = (int) $used['slot'];
+				}
+			}
+		}
+		return $return;
+	}
+
+	private function intOption($name, $default, $min, $max) {
+		if (isset($this->options[$name])) {
+			return self::clampInt($this->options[$name], $min, $max);
+		}
+		if ($this->loadedIsV1 && isset($this->loadedSettings[$name])) {
+			return self::clampInt($this->loadedSettings[$name], $min, $max);
+		}
+		return $default;
 	}
 
 	private function hasPendingOtpInput($slotKey, $typedKey) {
@@ -1409,12 +1579,29 @@ class AdminerLoginMfa extends Adminer\Plugin {
 				$this->loadedConfig = false;
 				return false;
 			}
-		} else {
+		} elseif (is_string($this->secret)) {
 			$this->loadedConfig = null;
 			return null;
+		} else {
+			// e.g. false from getenv() or from base64_decode() in strict mode
+			$this->loadedConfig = false;
+			return false;
+		}
+
+		if (!empty($decoded) && array_values($decoded) === $decoded) {
+			// A list instead of a map: secrets with an empty one among them, or a list in a JSON file
+			$this->loadedConfig = false;
+			return false;
 		}
 
 		if ($this->detectV1Config($decoded)) {
+			foreach ($decoded as $key => $value) {
+				if (is_array($value) && !in_array((string) $key, array('version', 'settings', 'users'), true)) {
+					// Users outside "users" would be ignored
+					$this->loadedConfig = false;
+					return false;
+				}
+			}
 			if (array_key_exists('version', $decoded)) {
 				if (!is_int($decoded['version']) || $decoded['version'] !== 1) {
 					$this->loadedConfig = false;
@@ -1446,21 +1633,10 @@ class AdminerLoginMfa extends Adminer\Plugin {
 		if (array_key_exists('version', $map)) {
 			return true;
 		}
-		if (isset($map['users']) && is_array($map['users']) && !$this->isSecretList($map['users'])) {
-			if (isset($map['settings']) && is_array($map['settings'])) {
+		// A list is the devices of a user with that name in the v0 format
+		foreach (array('users', 'settings') as $key) {
+			if (isset($map[$key]) && is_array($map[$key]) && array_values($map[$key]) !== $map[$key]) {
 				return true;
-			}
-			foreach ($map['users'] as $scopeVal) {
-				if (is_array($scopeVal)) {
-					if (isset($scopeVal['authenticators']) && is_array($scopeVal['authenticators'])) {
-						return true;
-					}
-					foreach ($scopeVal as $userVal) {
-						if (is_array($userVal) && isset($userVal['authenticators']) && is_array($userVal['authenticators'])) {
-							return true;
-						}
-					}
-				}
 			}
 		}
 		return false;
@@ -1481,7 +1657,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 				$direct[(string) $rawKey] = $entry;
 				continue;
 			}
-			if (!is_array($entry)) {
+			if (!is_array($entry) || (isset($entry['required']) && is_bool($entry['required']))) {
+				$direct[(string) $rawKey] = $entry; // a user; normalizeUserRecord() judges the entry
 				continue;
 			}
 			$keyStr = (string) $rawKey;
@@ -1554,7 +1731,8 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			if ($res === false) {
 				return array('required' => true, 'authenticators' => array(), 'error' => true);
 			}
-			return $this->normalizeUserRecord($res);
+			// null and an empty array mean that the user has no MFA
+			return ($res === null || $res === array() ? array('required' => null, 'authenticators' => array()) : $this->normalizeUserRecord($res));
 		}
 
 		if ($this->isSecretList($this->secret)) {
@@ -1624,25 +1802,38 @@ class AdminerLoginMfa extends Adminer\Plugin {
 
 	/** Normalize v0 secret strings, authenticator lists, or v1 user records into a canonical structure
 	* @param mixed $entry
-	* @return array{required: bool|null, authenticators: list<array<string, mixed>>}
+	* @return array{required: bool|null, authenticators: list<array<string, mixed>>, error?: bool} error if a listed user's entry can't be understood
 	*/
 	private function normalizeUserRecord($entry) {
 		$required = null;
 		$rawList = array();
+		$error = false;
 
 		if (is_string($entry) && $entry !== '') {
 			$rawList = array($entry);
 		} elseif (is_array($entry)) {
 			if (array_key_exists('authenticators', $entry) && is_array($entry['authenticators'])) {
-				if (array_key_exists('required', $entry) && is_bool($entry['required'])) {
+				if (array_key_exists('required', $entry)) {
 					$required = $entry['required'];
 				}
 				$rawList = array_values($entry['authenticators']);
+			} elseif (isset($entry['required']) && is_bool($entry['required']) && !array_key_exists('authenticators', $entry)) {
+				$required = $entry['required'];
 			} elseif (isset($entry['type']) && is_string($entry['type'])) {
 				$rawList = array($entry);
 			} elseif (array_values($entry) === $entry) {
 				$rawList = $entry;
+			} else {
+				$error = true;
 			}
+		} else {
+			$error = true;
+		}
+		if ($required !== null && !is_bool($required)) {
+			$error = true;
+		}
+		if (!$rawList && $required === null) {
+			$error = true; // listed, but without devices; "required": false says that this is on purpose
 		}
 
 		$authenticators = array();
@@ -1663,9 +1854,14 @@ class AdminerLoginMfa extends Adminer\Plugin {
 					'active' => $active,
 					'data' => $data,
 				);
+			} else {
+				$error = true;
 			}
 		}
 
+		if ($error) {
+			return array('required' => true, 'authenticators' => array(), 'error' => true);
+		}
 		return array(
 			'required' => $required,
 			'authenticators' => $authenticators,
@@ -1732,6 +1928,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			'Failed to send verification code.' => 'Nepodařilo se odeslat ověřovací kód.',
 			'Verification code expired. Submit with an empty OTP to request a new code.' =>
 				'Platnost ověřovacího kódu vypršela. Odešlete formulář s prázdným polem OTP pro vyžádání nového kódu.',
+			'Too many invalid one-time codes for this user. Try again later.' => 'Příliš mnoho neplatných jednorázových hesel tohoto uživatele. Zkuste to později.',
 			'Too many invalid verification attempts. Submit with an empty OTP to request a new code.' =>
 				'Příliš mnoho neplatných pokusů o ověření. Odešlete formulář s prázdným polem OTP pro vyžádání nového kódu.',
 		),
@@ -1749,6 +1946,7 @@ class AdminerLoginMfa extends Adminer\Plugin {
 			'Failed to send verification code.' => 'Bestätigungscode konnte nicht gesendet werden.',
 			'Verification code expired. Submit with an empty OTP to request a new code.' =>
 				'Bestätigungscode abgelaufen. Senden Sie das Formular mit leerem OTP-Feld ab, um einen neuen Code anzufordern.',
+			'Too many invalid one-time codes for this user. Try again later.' => 'Zu viele ungültige Einmal-Passwörter für diesen Benutzer. Versuchen Sie es später erneut.',
 			'Too many invalid verification attempts. Submit with an empty OTP to request a new code.' =>
 				'Zu viele ungültige Versuche. Senden Sie das Formular mit leerem OTP-Feld ab, um einen neuen Code anzufordern.',
 		),

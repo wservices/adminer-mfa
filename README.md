@@ -17,7 +17,8 @@ Standalone MFA plugin (`AdminerLoginMfa`) compatible with Adminer 5 & 6's `admin
   - Constant-time `hash_equals()` comparison for both TOTP (SHA-1/SHA-256/SHA-512) and Email OTP.
   - Zero-padded OTP generation (fixes leading-zero 6-digit codes such as `012345`).
   - Email OTP codes generated with `random_int()`, stored in `$_SESSION` as `HMAC-SHA256(code, 256-bit random nonce)` (avoiding plaintext in session dumps/logs), single-use, locked via `restart_session()` before read/write, rate-limited by `resend_cooldown` (retained across exhaustion and logout), and protected against CRLF/sendmail header injection.
-  - Fail-closed behavior on missing, unreachable, empty, oversized, or corrupt JSON files, unsupported or non-integer schema versions, failing dynamic callbacks (`false`), unreadable DB session/account names, mail delivery errors, or accounts configured exclusively with unsupported future authenticator types.
+  - Codes work once across all sessions, and too many invalid codes lock the user's logins for a while (`max_failures`, `lockout`), whatever address they come from.
+  - Fail-closed behavior on user records that can't be understood, on missing, unreachable, empty, oversized, or corrupt JSON files, unsupported or non-integer schema versions, failing dynamic callbacks (`false`), unreadable DB session/account names, mail delivery errors, or accounts configured exclusively with unsupported future authenticator types.
   - Per-`(driver, server, username)` session verification tracking bound to an active-authenticator fingerprint (revoking/rotating authenticators invalidates existing verified sessions) with optional `session_ttl` and session ID regeneration on MFA completion.
   - Unconditionally strips `permanent` login cookies on login POSTs to prevent pre-auth OTP/enumeration oracles and persistent password cookies.
   - Clears per-slot pending OTP on every exit path (including opt-out users) and never echoes submitted OTP values back into HTML.
@@ -209,7 +210,8 @@ new AdminerLoginMfa('/var/lib/adminer/totp_secrets.json');
 
 ```php
 new AdminerLoginMfa(function ($driver, $server, $username) {
-	// Return a list of secret strings (v0), a list of authenticator arrays,
+	// Return a list of secret strings (v0), a list of authenticator arrays, null or an
+	// empty array for a user without MFA, false if the lookup failed (login refused),
 	// or array('required' => true, 'authenticators' => array(...)) (v1).
 	// Called for each name the user is known by: the typed one and, for MySQL,
 	// MariaDB and PostgreSQL, the account the server logged in.
@@ -229,7 +231,7 @@ new AdminerLoginMfa(
 	$options = array()    // array: mail_sender, email_from, email_subject, email_body,
 	                      //        email_digits, email_ttl, email_max_attempts, email_resend_cooldown,
 	                      //        otp_help, session_ttl, case_insensitive_usernames,
-	                      //        allow_mariadb_expired_password
+	                      //        allow_mariadb_expired_password, state_file, max_failures, lockout
 );
 ```
 
@@ -239,7 +241,8 @@ new AdminerLoginMfa(
 - Pair `driver@server` scoping with `AdminerLoginServers` (or `require_all: true`) so clients cannot connect via alternative hostnames or IP addresses.
 - Run Adminer in its own isolated PHP-FPM pool (dedicated OS user, `open_basedir`, private `sys_temp_dir` and `session.save_path`). Note that if PHP session storage itself is compromised, an attacker can read both Adminer's session DB passwords (`$_SESSION["pwds"]`) and brute-force short Email OTP HMACs offline.
 - Configure SPF/DKIM/DMARC for `email.from` and prefer an authenticated SMTP relay via `mail_sender`.
-- Built-in TOTP replay tracking (`$_SESSION["otp_last_slot"]`) and Email OTP challenges (`$_SESSION["otp_email"]`) are scoped per PHP session; preventing cross-session TOTP replay or Email OTP flooding requires external state (e.g. via a callable backend or the planned `state_store`).
+- Used codes and the count of invalid codes are kept in `adminer-mfa-state.json` in PHP's temporary directory (`upload_tmp_dir` or `sys_temp_dir`), shared by all sessions. If other users of the server can write to that directory, set the `state_file` option to a path only PHP can write to: logins that need a code are refused if the file is a symbolic link, belongs to somebody else or can't be written. After `max_failures` (10) invalid codes in a row, a user's logins are refused for `lockout` seconds (1800), and again after each further invalid code, until a valid one or a day without one. Only somebody who knows the database password can lock a user, and sessions already logged in stay so.
+- Every listed user needs a readable record: an empty device list, an authenticator without `type` or `required` other than `true`/`false` is a configuration error for that user. To let a listed user in without a code, use `{"required": false, "authenticators": []}`.
 - Expired-password logins on MySQL and MariaDB fail closed by default (because `CURRENT_USER()` cannot be queried to detect proxy accounts); only set `'allow_mariadb_expired_password' => true` in `$options` on MariaDB deployments that do not use proxy users.
 
 ## Running Tests
